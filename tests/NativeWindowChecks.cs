@@ -28,6 +28,8 @@ sealed class CheckedForm : MainForm
 
 static class NativeWindowChecks
 {
+    static readonly Size ExpectedWindowSize = new Size(400, 656);
+
     [DllImport("user32.dll", SetLastError = true)]
     static extern bool RegisterHotKey(IntPtr window, int id, uint modifiers, uint key);
     [DllImport("user32.dll", SetLastError = true)]
@@ -194,6 +196,7 @@ static class NativeWindowChecks
                 AssertUnavailable(probeHandle, Keys.F11, "Toggle registration blocks a second native owner");
 
                 CheckBackdropTransitions(form);
+                CheckStatusAnimation(form);
                 CheckNativeShellFrame(form);
                 CheckCaptionLifecycle(form);
                 CheckMovement(form, screens);
@@ -317,6 +320,46 @@ static class NativeWindowChecks
         }
     }
 
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    static extern bool SystemParametersInfo(uint action, uint parameter, out int enabled, uint flags);
+
+    static void CheckStatusAnimation(CheckedForm form)
+    {
+        bool dark = Theme.IsDark, highContrast = Theme.HighContrast;
+        int enabled;
+        bool motion = !highContrast && SystemParametersInfo(0x1042, 0, out enabled, 0) && enabled != 0;
+        var animation = Field<System.Windows.Forms.Timer>(form, "animTimer");
+        var movement = Field<System.Windows.Forms.Timer>(form, "timer");
+        Call(form, "Toggle");
+        try
+        {
+            Record("Active status pulse follows the Windows animation preference",
+                movement.Enabled && animation.Enabled == motion, "Windows motion allowed=" + motion);
+            form.Hide();
+            Record("Hiding stops the status pulse and preserves movement", !animation.Enabled && movement.Enabled, "Hidden window");
+            form.Show();
+            Pump();
+            Record("Showing restores the preferred status pulse", animation.Enabled == motion && movement.Enabled, "Restored window");
+            form.WindowState = FormWindowState.Minimized;
+            Pump();
+            Record("Minimizing stops the status pulse and preserves movement", !animation.Enabled && movement.Enabled, "Minimized window");
+            RestoreWithoutActivation(form);
+            Pump();
+            Record("Restoring resumes the preferred status pulse", animation.Enabled == motion && movement.Enabled, "Restored window");
+            Theme.SetPalette(dark, true);
+            Call(form, "ApplyTheme");
+            Record("High contrast disables the status pulse and preserves movement",
+                !animation.Enabled && movement.Enabled, "Contrast theme");
+        }
+        finally
+        {
+            Call(form, "Toggle");
+            Theme.SetPalette(dark, highContrast);
+            Call(form, "ApplyTheme");
+        }
+        Record("Switching off stops both timers", !movement.Enabled && !animation.Enabled, "Idle window");
+    }
+
     static void Repaint(CheckedForm form)
     {
         form.Refresh();
@@ -333,15 +376,15 @@ static class NativeWindowChecks
         bool clientOk = GetClientRect(form.Handle, out client);
         bool windowOk = GetWindowRect(form.Handle, out window);
         Record("Invisible native frame keeps the compact full client", clientOk && windowOk &&
-            client.Right - client.Left == 300 && client.Bottom - client.Top == 590 &&
-            window.Right - window.Left == 300 && window.Bottom - window.Top == 590,
+            new Size(client.Right - client.Left, client.Bottom - client.Top) == ExpectedWindowSize &&
+            new Size(window.Right - window.Left, window.Bottom - window.Top) == ExpectedWindowSize,
             "Client=" + (client.Right-client.Left) + "x" + (client.Bottom-client.Top) + "; window=" + (window.Right-window.Left) + "x" + (window.Bottom-window.Top));
 
         IntPtr rectMemory = Marshal.AllocHGlobal(Marshal.SizeOf(typeof(NativeRect)));
         IntPtr minMaxMemory = Marshal.AllocHGlobal(Marshal.SizeOf(typeof(MinMaxInfo)));
         try
         {
-            var proposed = new NativeRect { Left = 13, Top = 29, Right = 313, Bottom = 619 };
+            var proposed = new NativeRect { Left = 13, Top = 29, Right = 13 + ExpectedWindowSize.Width, Bottom = 29 + ExpectedWindowSize.Height };
             Marshal.StructureToPtr(proposed, rectMemory, false);
             SendMessage(form.Handle, 0x0083, IntPtr.Zero, rectMemory);
             var actual = (NativeRect)Marshal.PtrToStructure(rectMemory, typeof(NativeRect));
@@ -350,7 +393,8 @@ static class NativeWindowChecks
             Marshal.StructureToPtr(new MinMaxInfo(), minMaxMemory, false);
             SendMessage(form.Handle, 0x0024, IntPtr.Zero, minMaxMemory);
             var sizing = (MinMaxInfo)Marshal.PtrToStructure(minMaxMemory, typeof(MinMaxInfo));
-            Record("Native min/max tracking keeps the fixed app dimensions", sizing.MinTrackSize.X == 300 && sizing.MinTrackSize.Y == 590 && sizing.MaxTrackSize.X == 300 && sizing.MaxTrackSize.Y == 590,
+            Record("Native min/max tracking keeps the fixed app dimensions", new Size(sizing.MinTrackSize.X, sizing.MinTrackSize.Y) == ExpectedWindowSize &&
+                new Size(sizing.MaxTrackSize.X, sizing.MaxTrackSize.Y) == ExpectedWindowSize,
                 "Min=" + sizing.MinTrackSize.X + "x" + sizing.MinTrackSize.Y + "; max=" + sizing.MaxTrackSize.X + "x" + sizing.MaxTrackSize.Y);
         }
         finally { Marshal.FreeHGlobal(rectMemory); Marshal.FreeHGlobal(minMaxMemory); }
@@ -561,14 +605,22 @@ static class NativeWindowChecks
         return SendMessage(form.Handle, 0x0084, IntPtr.Zero, (IntPtr)packed).ToInt64();
     }
 
+    // Short work areas can have less spare height than a fixed test offset.
+    // Start each move from a reachable position so clamping is tested separately.
+    static Rectangle TestBounds(Rectangle area, int inset)
+    {
+        int x = Math.Min(inset, Math.Max(0, area.Width - ExpectedWindowSize.Width) / 2);
+        int y = Math.Min(inset, Math.Max(0, area.Height - ExpectedWindowSize.Height) / 2);
+        return new Rectangle(new Point(area.Left + x, area.Top + y), ExpectedWindowSize);
+    }
+
     static void CheckMovement(CheckedForm form, Screen[] screens)
     {
         Screen primary = Screen.PrimaryScreen;
         Rectangle area = primary.WorkingArea;
-        form.Bounds = new Rectangle(area.Left + 140, area.Top + 160, form.Width, form.Height);
         foreach (Keys direction in new[] { Keys.Left, Keys.Right, Keys.Up, Keys.Down })
         {
-            form.Bounds = new Rectangle(area.Left + 140, area.Top + 160, form.Width, form.Height);
+            form.Bounds = TestBounds(area, 140);
             Rectangle before = form.Bounds;
             bool consumed = form.Command(Keys.Alt | direction);
             bool changed = form.Bounds != before;
@@ -623,7 +675,7 @@ static class NativeWindowChecks
         {
             if (other.DeviceName == pointer.DeviceName) continue;
             Rectangle work = other.WorkingArea;
-            form.Bounds = new Rectangle(work.Left + 120, work.Top + 120, 300, 590);
+            form.Bounds = TestBounds(work, 120);
             form.Hide();
             SendMessage(form.Handle, 0x0312, (IntPtr)recoveryId, IntPtr.Zero);
             Pump();
@@ -680,7 +732,7 @@ static class NativeWindowChecks
             Rectangle normal = (Rectangle)Call(form, "NormalWindowBounds");
             bool statePreserved = mode == "hidden" ? !form.Visible : mode == "minimized" ? form.WindowState == FormWindowState.Minimized && form.Visible
                 : mode == "hidden-minimized" ? !form.Visible && form.WindowState == FormWindowState.Minimized : form.Visible;
-            Record("Display change repairs " + mode + " bounds and preserves state", FullyVisible(normal) && statePreserved && normal.Size == new Size(300, 590),
+            Record("Display change repairs " + mode + " bounds and preserves state", FullyVisible(normal) && statePreserved && normal.Size == ExpectedWindowSize,
                 "Normal=" + normal + "; visible=" + form.Visible + "; state=" + form.WindowState);
             Record("Display recovery persists " + mode + " location", SavedPoint() == normal.Location, SavedPoint().ToString());
             if (mode == "minimized" || mode == "hidden-minimized")
@@ -689,7 +741,7 @@ static class NativeWindowChecks
                 RestoreWithoutActivation(form);
                 Pump();
                 Record("Restoring " + mode + " after display repair keeps full visible app",
-                    FullyVisible(form.Bounds) && form.Size == new Size(300, 590) && form.Location == normal.Location,
+                    FullyVisible(form.Bounds) && form.Size == ExpectedWindowSize && form.Location == normal.Location,
                     "Restored=" + form.Bounds + "; expected=" + normal);
             }
         }
@@ -699,7 +751,7 @@ static class NativeWindowChecks
         form.Location = new Point(area.Right - 1, area.Bottom - 1);
         SendMessage(form.Handle, 0x001A, (IntPtr)0x002F, IntPtr.Zero);
         Pump();
-        Record("Work-area change clamps partial intersection", FullyVisible(form.Bounds) && form.Size == new Size(300, 590), form.Bounds.ToString());
+        Record("Work-area change clamps partial intersection", FullyVisible(form.Bounds) && form.Size == ExpectedWindowSize, form.Bounds.ToString());
     }
 
     static void CheckSettingPreservation(CheckedForm form)
@@ -720,7 +772,7 @@ static class NativeWindowChecks
         Pump(350);
         Screen[] screens = Screen.AllScreens;
         Rectangle targetArea = screens[screens.Length - 1].WorkingArea;
-        Point target = new Point(targetArea.Left + 180, targetArea.Top + 180);
+        Point target = TestBounds(targetArea, 180).Location;
         bool moved = SetWindowPos(form.Handle, IntPtr.Zero, target.X, target.Y, 0, 0, 0x0015);
         Pump(350);
         Record("Native shell-style move saves its position after settling", moved && form.Location == target && SavedPoint() == target && FullyVisible(form.Bounds),

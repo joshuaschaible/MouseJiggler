@@ -1,14 +1,57 @@
-:root { color-scheme: dark; font: 12px/1.5 system-ui, sans-serif; color: #d8d8df; background: #2d2d2d; }
-body { margin: 16px 12px; }
-p { margin: 0 0 12px; }
-#status { font-weight: 600; color: #e8e9ef; }
-#status[data-status="ACTIVE"] { color: #00d4ff; }
-label { display: block; margin: 18px 0 6px; font-weight: 600; }
-label span { color: #aaaab4; font-weight: 400; }
-input { box-sizing: border-box; width: 100%; padding: 7px 8px; border: 1px solid #60606a; border-radius: 4px; background: #202024; color: #f0f0f5; font: inherit; }
-input:focus { outline: 2px solid #8d7aff; outline-offset: 1px; }
-button { border: 1px solid #6b5eaf; border-radius: 4px; padding: 6px 12px; background: #49358b; color: #f4f1ff; font: inherit; cursor: pointer; }
-button:hover { background: #5b43a9; }
+:root {
+  color-scheme: dark;
+  font: 13px/1.5 "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+  color: #eff3f4;
+  background: #252a2c;
+}
+
+body { margin: 14px; }
+p { margin: 0; }
+
+.connection {
+  padding: 12px 14px;
+  background: #2e3437;
+  border: 1px solid #434b50;
+  border-radius: 8px;
+}
+
+#status { display: flex; align-items: center; gap: 8px; font-weight: 600; }
+#status::before {
+  content: "";
+  width: 7px;
+  height: 7px;
+  flex: 0 0 auto;
+  border: 1px solid #a7b3b8;
+  border-radius: 50%;
+}
+#status[data-status="ACTIVE"]::before {
+  border-color: #76f3ce;
+  background: #76f3ce;
+  box-shadow: 0 0 6px #76f3ce60;
+}
+#status[data-status="OFFLINE"]::before { border-style: dashed; }
+#detail, .hint { margin-top: 6px; color: #bdc7cb; font-size: 12px; }
+
+button, input { box-sizing: border-box; font: inherit; border-radius: 4px; }
+button {
+  margin-top: 10px;
+  padding: 4px 14px;
+  border: 1px solid #5c6a70;
+  background: #3e484c;
+  color: #f2f6f7;
+  cursor: pointer;
+}
+button:hover:enabled { background: #48545a; }
+button:active:enabled { background: #353e42; }
 button:disabled { opacity: .55; cursor: default; }
-button:focus-visible { outline: 2px solid #ad9aff; outline-offset: 2px; }
-.hint { margin-top: 8px; color: #b4b4bd; }
+button:focus-visible, input:focus-visible { outline: 2px solid #76f3ce; outline-offset: 2px; }
+
+label { display: block; margin: 16px 0 6px; font-weight: 600; }
+label span { color: #bdc7cb; font-weight: 400; }
+input {
+  width: 100%;
+  padding: 6px 9px;
+  border: 1px solid #66747a;
+  background: #1c2225;
+  color: #f2f6f7;
+}

@@ -83,7 +83,7 @@ class Controller {
     this.send({ event: 'setImage', context, payload: { image: IMAGES[title], state, target: 0 } });
     this.send({ event: 'setTitle', context, payload: { title, state, target: 0 } });
     this.send({ event: 'sendToPropertyInspector', action: ACTION, context, payload: {
-      status: title, detail: detail || (title === 'ACTIVE' ? 'Jiggling is on.' : title === 'IDLE' ? 'Jiggling is off.' : 'Press the button to start Mouse Jiggler.')
+      status: title, detail: detail || (title === 'ACTIVE' ? 'Jiggling is on.' : title === 'IDLE' ? 'Jiggling is off.' : 'Stream Deck cannot read Mouse Jiggler’s status. If the app is already open, restart or update it. If it is closed, press the button to start it.')
     } });
   }
 

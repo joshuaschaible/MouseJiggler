@@ -42,7 +42,7 @@ window.connectElgatoStreamDeckSocket = (port, uuid, registerEvent, info, actionI
       testButton.disabled = false;
       const label = value.payload?.status;
       status.dataset.status = label || '';
-      status.textContent = label === 'ACTIVE' ? 'Active — jiggling is on' : label === 'IDLE' ? 'Idle — jiggling is off' : label === 'STARTING' ? 'Starting Mouse Jiggler…' : 'Mouse Jiggler is closed or unavailable';
+      status.textContent = label === 'ACTIVE' ? 'Active — jiggling is on' : label === 'IDLE' ? 'Idle — jiggling is off' : label === 'STARTING' ? 'Starting Mouse Jiggler…' : 'Unable to connect to Mouse Jiggler';
       detail.textContent = value.payload?.detail || '';
     }
   };

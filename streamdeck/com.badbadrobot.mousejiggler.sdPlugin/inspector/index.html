@@ -8,13 +8,15 @@
   <link rel="stylesheet" href="inspector.css">
 </head>
 <body>
-  <p id="status" role="status">Checking Mouse Jiggler…</p>
-  <p id="detail">The button shows the app’s live on/off status.</p>
-  <button id="test-button" type="button" disabled>Test button</button>
+  <div class="connection">
+    <p id="status" role="status">Checking Mouse Jiggler…</p>
+    <p id="detail">The button shows the app’s live on/off status.</p>
+    <button id="test-button" type="button" aria-describedby="toggle-help" disabled>Test button</button>
+    <p class="hint" id="toggle-help">Press once to toggle. If the app is closed, the button opens it in the tray and turns jiggling on.</p>
+  </div>
   <label for="app-path">App location <span>(optional)</span></label>
-  <input id="app-path" type="text" placeholder="C:\…\MouseJiggler.exe" spellcheck="false" autocomplete="off">
-  <p class="hint">Leave blank to find the app automatically. If you move it, enter the full path to MouseJiggler.exe.</p>
-  <p class="hint">Press once to toggle. If the app is closed, the button opens it in the tray and turns jiggling on.</p>
+  <input id="app-path" type="text" aria-describedby="path-help" placeholder="C:\…\MouseJiggler.exe" spellcheck="false" autocomplete="off">
+  <p class="hint" id="path-help">Leave blank to find the app automatically. If you move it, enter the full path to MouseJiggler.exe.</p>
   <script src="inspector.js"></script>
 </body>
 </html>

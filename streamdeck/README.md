@@ -1,51 +1,51 @@
 # Mouse Jiggler for Stream Deck
 
-The **Toggle Mouse Jiggler** action controls the app directly and displays its real state. It uses the same power symbol and violet/cyan accents as the app.
+The **Toggle Mouse Jiggler** action starts or stops movement without bringing the [Windows app](../README.md) to the front. The key shows the app’s current state.
 
-| Button | Meaning |
+| Key | Meaning |
 |---|---|
-| **ACTIVE** with a violet/cyan ring | Jiggling is on. Press to stop. |
-| **IDLE** with a muted ring | Jiggling is off. Press to start. |
-| **OFFLINE** with a muted icon | The app is closed or unavailable. Press to open it in the tray and start jiggling. |
+| **IDLE** · Graphite power button | The app is open and movement is off. Press to start. |
+| **ACTIVE** · Steady mint ring | Movement is on. Press to stop. |
+| **OFFLINE** · Dashed ring with a center dash | Stream Deck can’t read the app’s status. If the app is closed, press to open it in the tray and start movement. |
+| **STARTING** · Dashed ring | Stream Deck is opening the app and waiting for a response. |
 
-Changing the app through its window, tray menu, or keyboard shortcut updates the Stream Deck button within about half a second. Pressing the key never moves or focuses the app window. A closed app starts with `--background`, which opens hidden and idle, before one toggle turns it on.
+The key checks for changes every half second while visible. The mint ring stays steady even when the status dot in the desktop window pulses.
 
-## Install
+## Set up a key
 
-1. Install the companion Mouse Jiggler app from this repository.
-2. Open the packaged `com.badbadrobot.mousejiggler.streamDeckPlugin` file to install the plugin.
-3. Drag **Mouse Jiggler → Toggle Mouse Jiggler** onto a free Stream Deck key.
-4. Leave **App location** blank if the app is already running. If the app is in a different folder and has not been run yet, enter its full `MouseJiggler.exe` path in the action settings.
+1. [Download MouseJiggler.exe](https://github.com/joshuaschaible/MouseJiggler/releases/latest/download/MouseJiggler.exe) and open it once from the folder where you plan to keep it.
+2. [Package the plugin](#package-the-plugin) from the project source, then double-click `com.badbadrobot.mousejiggler.streamDeckPlugin` to install it.
+3. Open Stream Deck and drag **Mouse Jiggler → Toggle Mouse Jiggler** onto a free key.
+4. Leave **App location** blank to use the last recorded path. If you move the app, open it from its new folder or enter the full path to `MouseJiggler.exe` in the action settings.
+5. Press the key or select **Test button** in the action settings. Both controls toggle movement. Press again to stop.
 
-The plugin requires Windows 10 or later and Stream Deck 6.9 or later. It uses Stream Deck's bundled Node20 runtime and includes its JavaScript dependency; users do not need Node.js or npm installed separately.
+The plugin requires Stream Deck 6.9 or later on Windows 10 or later. Stream Deck supplies the Node.js runtime for the installed plugin.
 
-## Build and check
+## Package the plugin
 
-From the project directory, run:
+For packaging, install Node.js and the [Stream Deck CLI](https://docs.elgato.com/streamdeck/cli/intro/). In PowerShell, run these commands from the repository root.
 
 ```powershell
 .\streamdeck\Test-Plugin.ps1
-.\streamdeck\Build-Plugin.ps1
-```
-
-Tests use private test pipes, an isolated local WebSocket peer, and mocked app state. They do not control the real Mouse Jiggler app or modify production preferences. The tests cover live status synchronization, multiple keys, single-press behavior, offline launch, lost toggle responses, malformed responses, and request timeouts. Local WebSocket access must be permitted for the protocol test.
-
-The build is copied to `artifacts/streamdeck/com.badbadrobot.mousejiggler.sdPlugin`.
-
-Package it with the [official Stream Deck CLI](https://docs.elgato.com/streamdeck/cli/intro/):
-
-```powershell
 .\streamdeck\Pack-Plugin.ps1
 ```
 
-If the CLI is installed locally rather than on your command path, pass `-StreamDeckCli` with its `bin/streamdeck.mjs` path. The build and package outputs stay under the ignored `artifacts/` directory.
+The packaging script runs [Build-Plugin.ps1](Build-Plugin.ps1) and writes the installable file to `artifacts\streamdeck\com.badbadrobot.mousejiggler.streamDeckPlugin`. If the CLI is installed locally, pass `-StreamDeckCli` with the path to its `bin\streamdeck.mjs` file.
 
-## Local connection
+The tests use private test pipes, a local WebSocket connection, and simulated app state. They cover multiple keys, background launch, lost replies, timeouts, and status changes without controlling the running desktop app.
 
-The companion app publishes `%LOCALAPPDATA%\MouseJiggler\streamdeck.json` and serves a named pipe restricted to the current Windows user/session. The plugin reads the descriptor, connects locally, and sends one newline-terminated `status` or `toggle` command. Every displayed state comes from a successful app reply. There is no HTTP listener or external service.
+## If the key stays offline
 
-Requests are serialized and bounded. A toggle whose reply is lost is never retried, because it may have succeeded. The plugin reads status afterward to recover the actual result. Errors display **OFFLINE** and an alert until a valid response is available; it never assumes the app switched on.
+- **The app is closed.** Check **App location** and make sure the file is named `MouseJiggler.exe`. Press the key once and wait for **STARTING** to finish.
+- **The app is open.** Right-click its tray icon and choose **Exit**, then open the intended copy of `MouseJiggler.exe` in the same Windows session as Stream Deck. The key reconnects automatically.
+- **You built the app from source.** Run [Verify-Installation.ps1](../Verify-Installation.ps1) from the project folder with the app open. The script checks the build manifest, running executable, Windows session, and live status.
 
-The runtime uses Elgato's documented [WebSocket registration/events](https://docs.elgato.com/streamdeck/sdk/references/websocket/plugin/) and [property inspector interface](https://docs.elgato.com/streamdeck/sdk/references/websocket/ui/). `DisableAutomaticStates` ensures that the app, rather than an independent key counter, drives the displayed on/off state.
+## How the connection works
 
-The pinned MIT-licensed `ws` dependency and integrity details are included in `THIRD-PARTY-NOTICES.txt` and `vendor/ws/LICENSE`.
+The app writes its executable path and connection details to `%LOCALAPPDATA%\MouseJiggler\streamdeck.json`. The plugin reads that file and sends `status` and `toggle` requests over a named pipe restricted to the current Windows user and session.
+
+A key press sends one toggle request after the app responds. If the plugin needs to open the app first, it passes `--background` to start hidden and idle, even with **Start jiggling on launch** enabled. Windows sign-in uses `--silent`, which honors that preference. Polling and reconnection never start movement.
+
+If a toggle reply is lost, the plugin checks the current status without repeating the toggle. The key shows **OFFLINE** until it receives a valid reply.
+
+The plugin bundles the MIT-licensed `ws` dependency. See [third-party notices](com.badbadrobot.mousejiggler.sdPlugin/THIRD-PARTY-NOTICES.txt) and the [ws license](com.badbadrobot.mousejiggler.sdPlugin/vendor/ws/LICENSE).

@@ -49,6 +49,8 @@ $source = $source.Replace($preferencePath, ('@"' + $testRegistryPath + '\Persona
 Replace-ExactlyOne '"MouseJigglerShowWindow"' ('"MouseJigglerStartupChecks.' + $testId + '"')
 Replace-ExactlyOne '@"Local\MouseJiggler.SingleInstance"' ('@"Local\MouseJigglerStartupChecks.' + $testId + '"')
 Replace-ExactlyOne 'Visible = true,' 'Visible = false,'
+Replace-ExactlyOne '            Show();' '            StartupChecks.RecordShow(this);'
+Replace-ExactlyOne '            Activate();' '            /* Activation suppressed in the isolated startup fixture. */'
 
 # A deterministic in-memory preference and an opaque private test HWND prevent
 # dependence on Windows appearance changes. No production settings are accessed.
@@ -60,15 +62,16 @@ Stub-NativeMethod 'user32.dll' 'private static extern uint SendInput(uint nInput
 Stub-NativeMethod 'kernel32.dll' 'private static extern uint SetThreadExecutionState(uint esFlags);' 'private static uint SetThreadExecutionState(uint esFlags) { return esFlags; }'
 Replace-Pattern 'private void Toggle\(\)\s*\{' 'private void Toggle() { StartupChecks.ToggleCalls++;'
 
-# Reconstruct only the previous faulty startup behavior, against the same current
-# app and test harness, to show that the regression check catches it.
-if ([regex]::Matches($source, [regex]::Escape('if (silent) Toggle();')).Count -ne 1) {
-    throw 'Expected the direct one-time silent startup initialization.'
+# Reconstruct the former unconditional silent auto-start against this same
+# constructor/settings implementation: it must fail the missing/default-OFF gate.
+$launchExpression = 'if (startJigglingOnLaunch && !background) Toggle();'
+if ([regex]::Matches($source, [regex]::Escape($launchExpression)).Count -ne 1) {
+    throw 'Expected explicit launch opt-in with background-mode precedence.'
 }
-$legacySource = $source.Replace('if (silent) Toggle();', 'Load += delegate { if (silent) Toggle(); };')
+$legacySource = $source.Replace($launchExpression, 'if (silent) Toggle();')
 
 function Compile-Checks([string]$InputPath, [string]$ExecutablePath) {
-    & $compilerPath /nologo /target:exe /main:MouseJigglerApp.StartupChecks "/out:$ExecutablePath" /reference:System.dll /reference:System.Drawing.dll /reference:System.Windows.Forms.dll $InputPath (Join-Path $PSScriptRoot 'StartupChecks.cs')
+    & $compilerPath /nologo /target:exe /main:MouseJigglerApp.StartupChecks "/out:$ExecutablePath" /reference:System.dll /reference:System.Drawing.dll /reference:System.Windows.Forms.dll /reference:System.Web.Extensions.dll $InputPath (Join-Path $projectDirectory 'AppUpdates.cs') (Join-Path $PSScriptRoot 'StartupChecks.cs')
     if ($LASTEXITCODE -ne 0) { throw 'Startup-check compilation failed.' }
 }
 
@@ -79,10 +82,10 @@ try {
     $legacyOutput = & $legacyExecutablePath 2>&1
     $legacyExitCode = $LASTEXITCODE
     $legacyOutput | Set-Content -LiteralPath (Join-Path $OutputDirectory 'legacy-results.txt') -Encoding UTF8
-    if ($legacyExitCode -eq 0 -or ($legacyOutput -join "`n") -notmatch 'Silent startup jiggles before the first Load event') {
-        throw 'Expected the legacy startup variant to fail the hidden auto-start regression check.'
+    if ($legacyExitCode -eq 0 -or ($legacyOutput -join "`n") -notmatch 'fresh/silent construction') {
+        throw 'Expected unconditional silent auto-start to fail the default-OFF regression check.'
     }
-    Write-Output 'PASS: Legacy Load-dependent startup reproduces the hidden-start regression.'
+    Write-Output 'PASS: Former unconditional silent auto-start fails the default-OFF regression check.'
 
     Compile-Checks $temporarySourcePath $testExecutablePath
     $testOutput = & $testExecutablePath 2>&1

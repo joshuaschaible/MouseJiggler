@@ -1,3 +1,7 @@
 artifacts/
 /backups/
+/MouseJiggler.exe.previous
+/MouseJiggler.exe.previous.json
+/MouseJiggler.exe.*.tmp
+/MouseJiggler.exe.*.tmp.json
 /MouseJiggler (*conflicted copy*).exe

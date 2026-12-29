@@ -89,6 +89,23 @@ test('pipe rejects invalid JSON, partial close, oversized response and bounded t
   await assert.rejects(requestPipe('anything', 'delete'));
 });
 
+test('same client recovers after a stale pipe and replacement descriptor with a new process', async () => {
+  let current = { ...descriptor };
+  const client = new AppClient({ readFile: async () => JSON.stringify(current) });
+  const first = await pipeServer(socket => socket.once('data', () => socket.end(JSON.stringify(status(true)) + '\n')));
+  current.pipeName = first.pipeName;
+  try { assert.equal((await client.query('status')).active, true); }
+  finally { await first.close(); }
+  await assert.rejects(client.query('status'));
+  const second = await pipeServer(socket => socket.once('data', () => socket.end(JSON.stringify({ ...status(false), processId: 456 }) + '\n')));
+  current = { ...descriptor, pipeName: second.pipeName, processId: 456 };
+  try {
+    const response = await client.query('status');
+    assert.equal(response.processId, 456);
+    assert.equal(response.active, false);
+  } finally { await second.close(); }
+});
+
 test('descriptor BOM is supported; oversized/malformed descriptors never reach a pipe', async () => {
   const client = new AppClient({ readFile: async () => '\uFEFF' + JSON.stringify(descriptor), request: async () => status(false) });
   assert.equal((await client.query('status')).active, false);
@@ -152,6 +169,123 @@ test('one keyDown toggles once; keyUp and other action UUIDs are ignored', async
     assert.equal(f.calls.filter(v => v === 'toggle').length, 1);
     assert.equal(f.title('key-1'), 'ACTIVE');
   } finally { f.controller.dispose(); }
+});
+
+test('poll failure reports unknown connection and recovers ACTIVE without launching or toggling', async () => {
+  let reachable = true;
+  const f = fixture({ client: {
+    query: async command => { assert.equal(command, 'status'); if (!reachable) throw new Error('missing pipe'); return status(true); },
+    launch: async () => assert.fail('Polling must never launch the app')
+  } });
+  try {
+    await f.controller.handle(message('willAppear'));
+    assert.equal(f.title('key-1'), 'ACTIVE');
+    reachable = false;
+    await f.controller.refresh();
+    assert.equal(f.title('key-1'), 'OFFLINE');
+    assert.equal(f.controller.status, null);
+    const feedback = f.sent.filter(v => v.event === 'sendToPropertyInspector').at(-1).payload;
+    assert.match(feedback.detail, /cannot read.*status/);
+    assert.match(feedback.detail, /already open, restart or update/);
+    reachable = true;
+    await f.controller.refresh();
+    assert.equal(f.title('key-1'), 'ACTIVE');
+  } finally { f.controller.dispose(); }
+});
+
+test('passive Controller reconnect follows a real restarted app remaining IDLE without launch or mutation', async () => {
+  const sent = [];
+  const commands = [];
+  let launches = 0;
+  let current;
+  const serveState = async (processId, initialActive) => {
+    let active = initialActive;
+    return pipeServer(socket => socket.once('data', data => {
+      const command = data.toString().trim();
+      commands.push({ processId, command });
+      if (command === 'toggle') active = !active;
+      if (command === 'on') active = true;
+      if (command === 'off') active = false;
+      socket.end(JSON.stringify({ ...status(active), processId }) + '\n');
+    }));
+  };
+  let server = await serveState(123, true);
+  current = { ...descriptor, pipeName: server.pipeName };
+  const client = new AppClient({ readFile: async () => JSON.stringify(current) });
+  client.launch = async () => { launches++; assert.fail('Passive reconnect must never launch the app'); };
+  const controller = new Controller({ client, pollMs: 20, send: value => sent.push(value) });
+  const title = () => sent.filter(value => value.event === 'setTitle').at(-1)?.payload.title;
+  try {
+    await controller.handle(message('willAppear'));
+    assert.equal(title(), 'ACTIVE');
+    await server.close();
+    server = null;
+    await controller.handle({ event: 'applicationDidTerminate', payload: { application: 'MouseJiggler.exe' } });
+    assert.equal(title(), 'OFFLINE');
+    server = await serveState(456, false);
+    current = { ...descriptor, pipeName: server.pipeName, processId: 456 };
+    await controller.handle({ event: 'applicationDidLaunch', payload: { application: 'MouseJiggler.exe' } });
+    assert.equal(title(), 'IDLE');
+    assert.equal(controller.status.processId, 456);
+    await controller.handle(message('propertyInspectorDidAppear'));
+    await controller.handle(message('didReceiveSettings', 'key-1', { settings: { appPath: 'C:\\Jiggler\\MouseJiggler.exe' } }));
+    await controller.handle(message('sendToPlugin', 'key-1', { event: 'refresh' }));
+    const beforeTimerPolls = commands.length;
+    await waitFor(() => commands.length >= beforeTimerPolls + 2);
+    assert.equal(title(), 'IDLE');
+    assert.equal(controller.status.active, false);
+    assert.equal(launches, 0);
+    assert.ok(commands.length >= 6);
+    assert.ok(commands.every(value => value.command === 'status'), 'All passive app/inspector/reconnect/poll events must be read-only');
+    assert.equal(sent.filter(value => value.event === 'setState').at(-1).payload.state, 0);
+  } finally {
+    controller.dispose();
+    await controller.queue;
+    if (server) await server.close();
+  }
+});
+
+test('explicit offline Controller press launches a real IDLE pipe then turns it ON with one toggle', async () => {
+  const sent = [];
+  const commands = [];
+  let current;
+  let server;
+  let active = false;
+  let launches = 0;
+  const client = new AppClient({
+    readFile: async () => { if (!current) throw new Error('App has not started'); return JSON.stringify(current); },
+    stat: async () => ({ isFile: () => true }),
+    launch: async executable => {
+      assert.equal(executable, 'C:\\Jiggler\\MouseJiggler.exe');
+      launches++;
+      active = false; // --background is always IDLE, regardless of the app's launch preference.
+      server = await pipeServer(socket => socket.once('data', data => {
+        const command = data.toString().trim();
+        commands.push({ command, before: active });
+        if (command === 'toggle') active = !active;
+        if (command === 'on') active = true;
+        if (command === 'off') active = false;
+        socket.end(JSON.stringify({ ...status(active), processId: 456 }) + '\n');
+      }));
+      current = { ...descriptor, pipeName: server.pipeName, processId: 456 };
+    }
+  });
+  const controller = new Controller({ client, pollMs: 60000, send: value => sent.push(value) });
+  try {
+    await controller.handle(message('willAppear', 'key-1', { settings: { appPath: 'C:\\Jiggler\\MouseJiggler.exe' } }));
+    assert.equal(launches, 0);
+    await controller.handle(message('keyDown'));
+    await controller.handle(message('keyUp'));
+    assert.equal(launches, 1);
+    assert.deepEqual(commands, [{ command: 'status', before: false }, { command: 'toggle', before: false }]);
+    assert.equal(active, true);
+    assert.equal(controller.status.active, true);
+    assert.equal(sent.filter(value => value.event === 'setTitle').at(-1).payload.title, 'ACTIVE');
+  } finally {
+    controller.dispose();
+    await controller.queue;
+    if (server) await server.close();
+  }
 });
 
 test('rapid presses are serialized and each physical press performs one toggle', async () => {
@@ -313,6 +447,9 @@ test('property inspector routes settings, refresh and Test button with its regis
   socket.onmessage({ data: JSON.stringify({ event: 'sendToPropertyInspector', payload: { status: 'ACTIVE', detail: 'Jiggling is on.' } }) });
   assert.equal(elements.get('status').textContent, 'Active — jiggling is on');
   assert.equal(elements.get('test-button').disabled, false);
+  socket.onmessage({ data: JSON.stringify({ event: 'sendToPropertyInspector', payload: { status: 'OFFLINE', detail: 'Unable to read status.' } }) });
+  assert.equal(elements.get('status').textContent, 'Unable to connect to Mouse Jiggler');
+  assert.equal(elements.get('detail').textContent, 'Unable to read status.');
   socket.onclose();
   assert.equal(elements.get('test-button').disabled, true);
 });

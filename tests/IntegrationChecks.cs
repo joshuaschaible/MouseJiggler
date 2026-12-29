@@ -111,7 +111,7 @@ namespace MouseJigglerApp
         {
             CheckStartupMode(false, false, false, "Normal");
             CheckStartupMode(false, true, false, "Background");
-            CheckStartupMode(true, false, true, "Silent");
+            CheckStartupMode(true, false, false, "Silent");
             OpenForm(false, true);
             try
             {
@@ -143,7 +143,7 @@ namespace MouseJigglerApp
                     OnUi(delegate { Invoke(currentForm, "SetVisibleCore", true); });
                 State state = Snapshot();
                 Assert(state.Active == expectedActive, name + " startup has the expected timer state");
-                Assert(state.Toggles == togglesBefore + (silent ? 1 : 0), name + " initializes activity exactly once");
+                Assert(state.Toggles == togglesBefore + (expectedActive ? 1 : 0), name + " initializes activity exactly once");
                 Assert(!state.Visible && !state.NativeVisible && !state.TrayVisible, name + " fixture stays hidden without a real tray icon");
                 Assert(Success("status") == expectedActive, name + " status reports the real startup state over the pipe");
                 AssertUiState(expectedActive, name + " startup UI state");
@@ -379,8 +379,8 @@ namespace MouseJigglerApp
         static void AssertUiState(bool active, string message)
         {
             State state = Snapshot();
-            Assert(state.Active == active && state.Animation == active && state.PowerActive == active &&
-                state.Status == (active ? "ACTIVE" : "IDLE") && state.TrayText == (active ? "Mouse Jiggler (ON)" : "Mouse Jiggler (OFF)"), message);
+            Assert(state.Active == active && !state.Visible && !state.Animation && state.PowerActive == active &&
+                state.Status == (active ? "Active" : "Idle") && state.TrayText == (active ? "Mouse Jiggler (ON)" : "Mouse Jiggler (OFF)"), message);
         }
 
         static T OnUi<T>(Func<T> action)

@@ -3,8 +3,8 @@ using System.Drawing;
 using System.Windows.Forms;
 using MouseJigglerApp;
 
-// Compile with MouseJiggler.cs and /main:WindowPlacementTests. No forms are
-// created, hotkeys registered, input injected, or user settings read/written.
+// csc /main:WindowPlacementTests /out:artifacts\WindowPlacementTests.exe /reference:System.Web.Extensions.dll MouseJiggler.cs AppUpdates.cs tests\WindowPlacementTests.cs
+// No forms are created, hotkeys registered, input injected, or user settings read/written.
 static class WindowPlacementTests
 {
     private static int checks;

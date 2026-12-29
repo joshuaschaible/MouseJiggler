@@ -42,7 +42,7 @@ $copyPath = Join-Path $outputPath 'MouseJiggler.isolated.cs'
 [System.IO.File]::WriteAllText($copyPath, $source)
 $exePath = Join-Path $outputPath 'NativeWindowChecks.exe'
 $compiler = Join-Path $env:WINDIR 'Microsoft.NET\Framework\v4.0.30319\csc.exe'
-& $compiler /nologo /target:exe /main:NativeWindowChecks "/out:$exePath" /reference:System.dll /reference:System.Drawing.dll /reference:System.Windows.Forms.dll /reference:System.Web.Extensions.dll $copyPath (Join-Path $PSScriptRoot 'NativeWindowChecks.cs')
+& $compiler /nologo /target:exe /main:NativeWindowChecks "/out:$exePath" "/win32icon:$projectDirectory\MouseJiggler.ico" /reference:System.dll /reference:System.Drawing.dll /reference:System.Windows.Forms.dll /reference:System.Web.Extensions.dll $copyPath (Join-Path $projectDirectory 'AppUpdates.cs') (Join-Path $PSScriptRoot 'NativeWindowChecks.cs')
 if ($LASTEXITCODE -ne 0) { throw 'Native harness compilation failed.' }
 [System.IO.File]::WriteAllText((Join-Path $outputPath 'source-sha256.txt'), $sourceHash)
 $runArguments = @($outputPath)

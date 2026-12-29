@@ -37,6 +37,7 @@ $source = $source.Replace($windowsPreferencePath, ('@"' + $testPreferencePath + 
 Replace-ExactlyOne '"MouseJigglerShowWindow"' ('"MouseJigglerAppearanceChecks.' + $testId + '"')
 Replace-ExactlyOne '@"Local\MouseJiggler.SingleInstance"' ('@"Local\MouseJigglerAppearanceChecks.' + $testId + '"')
 Replace-ExactlyOne 'Visible = true,' 'Visible = false,'
+Replace-ExactlyOne 'private void SaveSettings()' 'private void SaveSettings() { } private void UnusedSaveSettings()'
 
 # The sandbox may prohibit even disposable registry keys. Override the preference
 # lookup only in the compiled test copy, while exercising the real notification
@@ -73,7 +74,7 @@ Stub-NativeMethod 'kernel32.dll' 'private static extern uint SetThreadExecutionS
 
 try {
     [IO.File]::WriteAllText($temporarySourcePath, $source, (New-Object Text.UTF8Encoding($false)))
-    & $compilerPath /nologo /target:exe /main:MouseJigglerApp.AppearanceChecks "/out:$testExecutablePath" /reference:System.dll /reference:System.Drawing.dll /reference:System.Windows.Forms.dll $temporarySourcePath (Join-Path $PSScriptRoot 'AppearanceChecks.cs')
+    & $compilerPath /nologo /target:exe /main:MouseJigglerApp.AppearanceChecks "/out:$testExecutablePath" "/win32icon:$projectDirectory\MouseJiggler.ico" /reference:System.dll /reference:System.Drawing.dll /reference:System.Windows.Forms.dll /reference:System.Web.Extensions.dll $temporarySourcePath (Join-Path $projectDirectory 'AppUpdates.cs') (Join-Path $PSScriptRoot 'AppearanceChecks.cs')
     if ($LASTEXITCODE -ne 0) { throw 'Appearance-check compilation failed.' }
     $testOutput = & $testExecutablePath $OutputDirectory 2>&1
     $testOutput | Set-Content -LiteralPath (Join-Path $OutputDirectory 'results.txt') -Encoding UTF8

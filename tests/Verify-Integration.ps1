@@ -76,7 +76,7 @@ if (-not (Test-Path -LiteralPath $compilerPath)) {
 }
 try {
     [IO.File]::WriteAllText($temporarySourcePath, $source, (New-Object Text.UTF8Encoding($false)))
-    & $compilerPath /nologo /target:exe /main:MouseJigglerApp.IntegrationChecks "/out:$testExecutablePath" /reference:System.dll /reference:System.Drawing.dll /reference:System.Windows.Forms.dll /reference:System.Web.Extensions.dll $temporarySourcePath (Join-Path $PSScriptRoot 'IntegrationChecks.cs')
+    & $compilerPath /nologo /target:exe /main:MouseJigglerApp.IntegrationChecks "/out:$testExecutablePath" /reference:System.dll /reference:System.Drawing.dll /reference:System.Windows.Forms.dll /reference:System.Web.Extensions.dll $temporarySourcePath (Join-Path $projectDirectory 'AppUpdates.cs') (Join-Path $PSScriptRoot 'IntegrationChecks.cs')
     if ($LASTEXITCODE -ne 0) { throw 'Integration-check compilation failed.' }
     [IO.File]::WriteAllText((Join-Path $outputPath 'source-sha256.txt'), $sourceHash)
     $testOutput = & $testExecutablePath $outputPath $pipePrefix $descriptorPath 2>&1

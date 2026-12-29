@@ -34,8 +34,10 @@ namespace MouseJigglerApp
 
             bool silent = false;
             bool background = false;
+            bool afterUpdate = false;
             foreach (var a in args)
             {
+                if (a == "--updated") afterUpdate = true;
                 if (a.Equals("--silent", StringComparison.OrdinalIgnoreCase) ||
                     a.Equals("/silent",  StringComparison.OrdinalIgnoreCase))
                     silent = true;
@@ -47,7 +49,14 @@ namespace MouseJigglerApp
             bool createdNew;
             using (var single = new System.Threading.Mutex(true, @"Local\MouseJiggler.SingleInstance", out createdNew))
             {
-                if (!createdNew)
+                // An update starts the new process before shutting down the old
+                // one, so a blocked launch can be rolled back without quitting.
+                if (!createdNew && afterUpdate)
+                {
+                    try { if (!single.WaitOne(15000)) return; }
+                    catch (System.Threading.AbandonedMutexException) { /* Acquired. */ }
+                }
+                else if (!createdNew)
                 {
                     // Already running: hand the window over to the existing copy and bail.
                     // Launching a second instance would otherwise fail to grab the hotkey.
@@ -56,8 +65,9 @@ namespace MouseJigglerApp
                 }
 
                 StreamDeckEnabled = true;
-                Application.Run(new MainForm(silent, background));
-                GC.KeepAlive(single);
+                var form = new MainForm(silent, background, afterUpdate);
+                using (var updates = new AppUpdates(form)) Application.Run(form);
+                single.ReleaseMutex();
             }
         }
     }
@@ -449,44 +459,98 @@ namespace MouseJigglerApp
         }
     }
 
+    enum LabelKind { Setting, Heading, Status, Summary, Hint }
+
     class ThemedLabel : Label
     {
+        public LabelKind Kind;
+        public string Glyph;
+        public bool Active;
+        public float Pulse;
+        private const int DotWidth = 25;
+
         public ThemedLabel()
         {
             SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint |
                 ControlStyles.Opaque | ControlStyles.SupportsTransparentBackColor, true);
             SetStyle(ControlStyles.OptimizedDoubleBuffer, false);
+            AutoSize = false;
+            UseMnemonic = false;
         }
         protected override void OnPaintBackground(PaintEventArgs e) { }
         protected override void OnPaint(PaintEventArgs e)
         {
+            // An animation tick only needs the dot, not a new text layer.
+            if (Kind == LabelKind.Status && !Theme.HighContrast && e.ClipRectangle.Right <= DotWidth)
+            {
+                AlphaSurface.Paint(e.Graphics, new Size(DotWidth, Height), PaintDot);
+                return;
+            }
             AlphaSurface.Paint(e.Graphics, ClientSize, PaintSurface);
         }
-        internal void PaintSurface(Graphics graphics)
+
+        public void AnimateDot(float pulse)
         {
-            graphics.Clear(Theme.Surface);
-            using (var brush = new SolidBrush(ForeColor))
-            using (var format = new StringFormat())
+            Pulse = pulse;
+            Invalidate(new Rectangle(0, 0, DotWidth, Height));
+        }
+
+        private void PaintDot(Graphics g)
+        {
+            g.Clear(Theme.Banner(Active));
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            var dot = Active ? Color.FromArgb(96, 255, 203) : Color.FromArgb(220, 215, 255);
+            using (var halo = new SolidBrush(Color.FromArgb(38 + (int)(42 * Pulse), dot)))
+                g.FillEllipse(halo, 0, Height / 2 - 9, 18, 18);
+            using (var fill = new SolidBrush(dot))
+                g.FillEllipse(fill, 4, Height / 2 - 5, 10, 10);
+        }
+
+        internal void PaintSurface(Graphics g)
+        {
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            bool showDot = Kind == LabelKind.Status && !Theme.HighContrast;
+            if (Kind == LabelKind.Setting) g.Clear(Theme.Panel);
+            else if (showDot) PaintDot(g);
+            else if (Kind == LabelKind.Status || Kind == LabelKind.Summary) g.Clear(Theme.Banner(Active));
+            else g.Clear(Theme.Surface);
+
+            int left = showDot ? DotWidth : 0;
+            if (Glyph != null)
             {
-                format.Alignment = TextAlign == ContentAlignment.MiddleCenter
-                    ? StringAlignment.Center : StringAlignment.Near;
-                format.LineAlignment = StringAlignment.Center;
-                graphics.DrawString(Text, Font, brush, ClientRectangle, format);
+                bool hint = Kind == LabelKind.Hint;
+                Theme.DrawGlyph(g, Glyph, hint ? 14 : 17, Theme.TextSecondary, 11, Height / 2);
+                left = hint ? 22 : 32;
             }
+            Theme.DrawText(g, Text, Font, ForeColor, new Rectangle(left, 0, Width - left, Height), false);
         }
     }
 
     // ---- Shared palette ----
     static class Theme
     {
+        private const uint SPI_GETCLIENTAREAANIMATION = 0x1042;
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        private static extern bool SystemParametersInfo(uint action, uint parameter, out int enabled, uint flags);
+
+        internal static bool MotionAllowed
+        {
+            get
+            {
+                int enabled;
+                return !HighContrast && SystemParametersInfo(SPI_GETCLIENTAREAANIMATION, 0, out enabled, 0)
+                    && enabled != 0;
+            }
+        }
+
         // An explicit alpha surface carries this tint over the native material.
         internal static bool MaterialEnabled;
         internal static Color Surface { get { return MaterialEnabled && !HighContrast
             ? Color.FromArgb(IsDark ? 220 : 235, Bg) : Bg; } }
         public static bool IsDark { get; private set; }
         public static bool HighContrast { get; private set; }
-        public static Color Bg, TitleDivider, Panel, PanelHover, PanelBorder;
-        public static Color TextPrimary, TextSecondary, TextDim, Violet, Cyan;
+        public static Color Bg, TitleDivider, Panel, PanelHover, PanelBorder, Input, InputBorder;
+        public static Color TextPrimary, TextSecondary, TextDim, Violet;
         public static Color RingOff, RingOffHover, ToggleThumb;
 
         static Theme() { Refresh(); }
@@ -517,28 +581,98 @@ namespace MouseJigglerApp
         {
             HighContrast = highContrast;
             IsDark = dark;
-            Bg            = dark ? Color.FromArgb(27, 28, 35) : Color.FromArgb(243, 243, 247);
-            TitleDivider  = dark ? Color.FromArgb(48, 49, 60) : Color.FromArgb(222, 223, 232);
-            Panel         = dark ? Color.FromArgb(37, 39, 49) : Color.FromArgb(253, 253, 255);
-            PanelHover    = dark ? Color.FromArgb(47, 49, 62) : Color.FromArgb(234, 234, 244);
-            PanelBorder   = dark ? Color.FromArgb(63, 65, 79) : Color.FromArgb(204, 205, 219);
-            TextPrimary   = dark ? Color.FromArgb(242, 243, 249) : Color.FromArgb(30, 31, 44);
-            TextSecondary = dark ? Color.FromArgb(181, 185, 202) : Color.FromArgb(81, 85, 107);
-            TextDim       = dark ? Color.FromArgb(166, 172, 193) : Color.FromArgb(89, 94, 115);
-            Violet        = dark ? Color.FromArgb(146, 116, 255) : Color.FromArgb(112, 74, 230);
-            Cyan          = dark ? Color.FromArgb(0, 212, 255) : Color.FromArgb(0, 103, 136);
-            RingOff       = dark ? Color.FromArgb(76, 80, 100) : Color.FromArgb(181, 184, 201);
-            RingOffHover  = dark ? Color.FromArgb(120, 126, 152) : Color.FromArgb(120, 125, 152);
-            ToggleThumb   = dark ? Color.FromArgb(247, 248, 252) : Color.White;
+            Bg            = dark ? Color.FromArgb(26, 27, 33) : Color.FromArgb(244, 245, 249);
+            TitleDivider  = dark ? Color.FromArgb(55, 56, 64) : Color.FromArgb(234, 235, 240);
+            Panel         = dark ? Color.FromArgb(37, 38, 46) : Color.White;
+            PanelHover    = dark ? Color.FromArgb(59, 60, 73) : Color.FromArgb(235, 234, 246);
+            PanelBorder   = dark ? Color.FromArgb(59, 60, 70) : Color.FromArgb(223, 225, 233);
+            Input         = dark ? Color.FromArgb(46, 47, 57) : Color.FromArgb(250, 250, 253);
+            InputBorder   = dark ? Color.FromArgb(74, 75, 88) : Color.FromArgb(215, 217, 227);
+            TextPrimary   = dark ? Color.FromArgb(246, 246, 251) : Color.FromArgb(29, 30, 43);
+            TextSecondary = dark ? Color.FromArgb(197, 199, 216) : Color.FromArgb(79, 84, 106);
+            TextDim       = dark ? Color.FromArgb(183, 186, 205) : Color.FromArgb(86, 92, 111);
+            Violet        = dark ? Color.FromArgb(175, 157, 255) : Color.FromArgb(100, 69, 211);
+            RingOff       = dark ? Color.FromArgb(157, 159, 177) : Color.FromArgb(116, 120, 136);
+            RingOffHover  = dark ? Color.FromArgb(209, 212, 226) : Color.FromArgb(81, 85, 102);
+            ToggleThumb   = dark ? Color.FromArgb(31, 25, 56) : Color.White;
             if (HighContrast)
             {
-                Bg = Panel = SystemColors.Window;
+                Bg = Panel = Input = SystemColors.Window;
                 PanelHover = SystemColors.Control;
                 TextPrimary = TextSecondary = TextDim = SystemColors.WindowText;
-                TitleDivider = PanelBorder = RingOff = RingOffHover = SystemColors.WindowText;
-                Violet = Cyan = SystemColors.Highlight;
+                TitleDivider = PanelBorder = InputBorder = RingOff = RingOffHover = SystemColors.WindowText;
+                Violet = SystemColors.Highlight;
                 ToggleThumb = SystemColors.HighlightText;
             }
+        }
+
+        public static Color Banner(bool active)
+        {
+            if (HighContrast) return SystemColors.Window;
+            return active ? Color.FromArgb(26, 74, 140) : Color.FromArgb(78, 52, 173);
+        }
+
+        // GDI+ has very few grayscale coverage levels at small sizes. Sample
+        // the glyphs at 3x, then filter the premultiplied color and alpha
+        // together. Keep the rest of the UI at native resolution.
+        internal const int TextScale = 3;
+
+        internal static float TextWidth(Graphics g, string text, Font font)
+        {
+            var state = g.Save();
+            try
+            {
+                g.ScaleTransform(TextScale, TextScale);
+                return g.MeasureString(text, font).Width;
+            }
+            finally { g.Restore(state); }
+        }
+
+        public static void DrawText(Graphics g, string text, Font font, Color color, Rectangle rect, bool centered)
+        {
+            if (String.IsNullOrEmpty(text) || rect.Width <= 0 || rect.Height <= 0) return;
+            var size = new Size(rect.Width * TextScale, rect.Height * TextScale);
+            using (var layer = AlphaSurface.Render(size, delegate(Graphics ink) {
+                ink.ScaleTransform(TextScale, TextScale);
+                DrawString(ink, text, font, color, rect.Size, centered);
+            }))
+            {
+                var state = g.Save();
+                try
+                {
+                    g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                    g.PixelOffsetMode = PixelOffsetMode.Half;
+                    g.DrawImage(layer, rect, 0, 0, layer.Width, layer.Height, GraphicsUnit.Pixel);
+                }
+                finally { g.Restore(state); }
+            }
+        }
+
+        private static void DrawString(Graphics g, string text, Font font, Color color, Size size, bool centered)
+        {
+            using (var b = new SolidBrush(color))
+            using (var format = new StringFormat {
+                Alignment = centered ? StringAlignment.Center : StringAlignment.Near,
+                LineAlignment = StringAlignment.Center, FormatFlags = StringFormatFlags.NoWrap,
+                Trimming = StringTrimming.EllipsisCharacter })
+                g.DrawString(text, font, b, new Rectangle(Point.Empty, size), format);
+        }
+
+        // Use the same symbols as the Windows shell. These code points are
+        // shared with the MDL2 font on systems without Segoe Fluent Icons.
+        public static void DrawGlyph(Graphics g, string glyph, int size, Color color, int cx, int cy)
+        {
+            if (glyph == "Windows")
+            {
+                using (var brush = new SolidBrush(color))
+                    for (int i = 0; i < 4; i++)
+                        g.FillRectangle(brush, cx - 8 + (i % 2) * 9, cy - 8 + (i / 2) * 9, 7, 7);
+                return;
+            }
+            using (var font = new Font("Segoe Fluent Icons", size, GraphicsUnit.Pixel))
+            using (var fallback = font.Name == "Segoe Fluent Icons" ? null :
+                new Font("Segoe MDL2 Assets", size, GraphicsUnit.Pixel))
+                DrawText(g, glyph, fallback ?? font, color, new Rectangle(cx - 14, cy - 14, 28, 28), true);
         }
 
         public static GraphicsPath RoundedRect(Rectangle r, int radius)
@@ -588,18 +722,112 @@ namespace MouseJigglerApp
     // ---- Base for flicker-free custom-drawn controls ----
     class CustomControl : Control
     {
+        protected bool Hover;
+        protected bool Pressed;
+        protected virtual Color FocusColor { get { return Theme.TextPrimary; } }
+
+        public CustomControl()
+        {
+            SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint |
+                ControlStyles.Opaque | ControlStyles.ResizeRedraw, true);
+            AccessibleRole = AccessibleRole.PushButton;
+            Cursor = Cursors.Hand;
+        }
+
         protected override void OnPaintBackground(PaintEventArgs e) { }
         protected override void OnPaint(PaintEventArgs e)
         {
-            AlphaSurface.Paint(e.Graphics, ClientSize, PaintSurface);
+            AlphaSurface.Paint(e.Graphics, ClientSize, delegate(Graphics g) {
+                PaintSurface(g);
+                if (Focused && ShowFocusCues && TabStop)
+                {
+                    using (var path = Theme.RoundedRect(new Rectangle(1, 1, Width - 3, Height - 3), 6))
+                    using (var outline = new Pen(FocusColor, 2f)) g.DrawPath(outline, path);
+                }
+            });
         }
         protected virtual void PaintSurface(Graphics graphics) { }
-        public CustomControl()
+        protected override void OnClick(EventArgs e)
         {
-            SetStyle(ControlStyles.AllPaintingInWmPaint |
-                     ControlStyles.UserPaint |
-                     ControlStyles.Opaque |
-                     ControlStyles.ResizeRedraw, true);
+            var mouse = e as MouseEventArgs;
+            if (mouse == null || mouse.Button == MouseButtons.Left) base.OnClick(e);
+        }
+        protected override void OnMouseEnter(EventArgs e) { Hover = true; Invalidate(); base.OnMouseEnter(e); }
+        protected override void OnMouseLeave(EventArgs e) { Hover = false; Invalidate(); base.OnMouseLeave(e); }
+        protected override void OnMouseDown(MouseEventArgs e)
+        {
+            if (e.Button == MouseButtons.Left) { Pressed = true; Invalidate(); }
+            base.OnMouseDown(e);
+        }
+        protected override void OnMouseUp(MouseEventArgs e)
+        {
+            if (e.Button == MouseButtons.Left) { Pressed = false; Invalidate(); }
+            base.OnMouseUp(e);
+        }
+        protected override void OnMouseCaptureChanged(EventArgs e)
+        {
+            if (!Capture) { Pressed = false; Invalidate(); }
+            base.OnMouseCaptureChanged(e);
+        }
+        protected override void OnGotFocus(EventArgs e) { Invalidate(); base.OnGotFocus(e); }
+        protected override void OnLostFocus(EventArgs e) { Pressed = false; Invalidate(); base.OnLostFocus(e); }
+
+        private bool IsActivationKey(Keys key)
+        {
+            return AccessibleRole != AccessibleRole.SpinButton && (key == Keys.Space || key == Keys.Enter);
+        }
+        protected override bool IsInputKey(Keys keyData)
+        {
+            return IsActivationKey(keyData) || base.IsInputKey(keyData);
+        }
+        protected override void OnKeyDown(KeyEventArgs e)
+        {
+            if (IsActivationKey(e.KeyData)) { Pressed = true; Invalidate(); e.Handled = true; }
+            base.OnKeyDown(e);
+        }
+        protected override void OnKeyUp(KeyEventArgs e)
+        {
+            if (Pressed && (e.KeyCode == Keys.Space || e.KeyCode == Keys.Enter))
+            {
+                Pressed = false;
+                Invalidate();
+                if (IsActivationKey(e.KeyData)) OnClick(EventArgs.Empty);
+                e.Handled = true;
+            }
+            base.OnKeyUp(e);
+        }
+
+        protected override AccessibleObject CreateAccessibilityInstance() { return new ControlInfo(this); }
+
+        sealed class ControlInfo : ControlAccessibleObject
+        {
+            private readonly CustomControl control;
+            public ControlInfo(CustomControl owner) : base(owner) { control = owner; }
+            public override AccessibleStates State
+            {
+                get
+                {
+                    var toggle = control as ToggleSwitch;
+                    return toggle != null && toggle.Checked ? base.State | AccessibleStates.Checked : base.State;
+                }
+            }
+            public override string Value
+            {
+                get
+                {
+                    var stepper = control as Stepper;
+                    if (stepper != null) return stepper.DisplayValue;
+                    return control is ShortcutButton ? control.Text : base.Value;
+                }
+            }
+            public override string DefaultAction
+            {
+                get { return control is Stepper ? null : (control is ToggleSwitch ? "Toggle" : "Press"); }
+            }
+            public override void DoDefaultAction()
+            {
+                if (control.Enabled && !(control is Stepper)) control.OnClick(EventArgs.Empty);
+            }
         }
     }
 
@@ -607,136 +835,87 @@ namespace MouseJigglerApp
     class TitleButton : CustomControl
     {
         private readonly bool isClose;
-        private bool hover;
-
         public TitleButton(bool close)
         {
             isClose = close;
-            Size = new Size(38, 30);
-            Cursor = Cursors.Hand;
+            Size = new Size(46, 40);
+            TabStop = false;
+            Cursor = Cursors.Default;
+            AccessibleName = close ? "Hide in system tray" : "Minimize";
         }
-
-        protected override void OnMouseEnter(EventArgs e) { hover = true;  Invalidate(); base.OnMouseEnter(e); }
-        protected override void OnMouseLeave(EventArgs e) { hover = false; Invalidate(); base.OnMouseLeave(e); }
 
         protected override void PaintSurface(Graphics g)
         {
-            g.SmoothingMode = SmoothingMode.AntiAlias;
-            // Extended DWM frames still draw native caption glyphs underneath
-            // the client. The custom header must occlude those pixels completely,
-            // including each separate child HWND used for our title buttons.
-            g.Clear(Theme.Bg);
-
-            if (hover)
+            // The extended frame still has a native caption behind these HWNDs.
+            var background = Theme.Bg;
+            var glyph = Theme.TextPrimary;
+            if (Hover)
             {
-                var bg = Theme.HighContrast ? SystemColors.Highlight
-                    : (isClose ? Color.FromArgb(196, 63, 78) : Theme.PanelHover);
-                using (var b = new SolidBrush(bg))
-                using (var p = Theme.RoundedRect(new Rectangle(3, 3, Width - 7, Height - 7), 6))
-                    g.FillPath(b, p);
+                background = Theme.HighContrast ? SystemColors.Highlight
+                    : (isClose ? Color.FromArgb(196, 43, 28) : Theme.PanelHover);
+                if (Theme.HighContrast || isClose) glyph = Theme.HighContrast ? SystemColors.HighlightText : Color.White;
             }
-
-            var glyph = hover && Theme.HighContrast ? SystemColors.HighlightText
-                : (hover && isClose ? Color.White : (hover ? Theme.TextPrimary : Theme.TextSecondary));
-            using (var pen = new Pen(glyph, 1.6f))
-            {
-                pen.StartCap = LineCap.Round;
-                pen.EndCap = LineCap.Round;
-                int cx = Width / 2, cy = Height / 2;
-                if (isClose)
-                {
-                    g.DrawLine(pen, cx - 5, cy - 5, cx + 5, cy + 5);
-                    g.DrawLine(pen, cx + 5, cy - 5, cx - 5, cy + 5);
-                }
-                else
-                {
-                    g.DrawLine(pen, cx - 6, cy, cx + 6, cy);
-                }
-            }
+            g.Clear(background);
+            Theme.DrawGlyph(g, isClose ? "\uE8BB" : "\uE921", 11, glyph, Width / 2, Height / 2);
         }
     }
 
-    // ---- The big glowing power button ----
     class PowerButton : CustomControl
     {
         private bool active;
-        private bool hover;
-        private bool pressed;
-        private float pulse; // 0..1, driven by the form's animation timer
-
         public bool Active
         {
             get { return active; }
-            set { active = value; Invalidate(); }
-        }
-
-        public float Pulse
-        {
-            get { return pulse; }
-            set { pulse = value; Invalidate(); }
+            set
+            {
+                active = value;
+                Text = AccessibleName = value ? "Stop jiggling" : "Start jiggling";
+                Invalidate();
+            }
         }
 
         public PowerButton()
         {
-            Cursor = Cursors.Hand;
+            Size = new Size(148, 42);
+            Active = false;
         }
-
-        protected override void OnMouseEnter(EventArgs e) { hover = true;  Invalidate(); base.OnMouseEnter(e); }
-        protected override void OnMouseLeave(EventArgs e) { hover = false; pressed = false; Invalidate(); base.OnMouseLeave(e); }
-        protected override void OnMouseDown(MouseEventArgs e) { pressed = true;  Invalidate(); base.OnMouseDown(e); }
-        protected override void OnMouseUp(MouseEventArgs e)   { pressed = false; Invalidate(); base.OnMouseUp(e); }
-
+        protected override Color FocusColor { get { return Theme.HighContrast ? Theme.TextPrimary : Color.White; } }
         protected override void PaintSurface(Graphics g)
         {
             g.SmoothingMode = SmoothingMode.AntiAlias;
-            g.Clear(Theme.Surface);
+            g.Clear(Theme.Banner(active));
+            var face = Pressed ? Color.FromArgb(220, 216, 245) : (Hover ? Color.FromArgb(240, 238, 255) : Color.White);
+            var ink = active ? Color.FromArgb(23, 62, 124) : Color.FromArgb(69, 44, 158);
+            if (Theme.HighContrast) { face = SystemColors.Highlight; ink = SystemColors.HighlightText; }
 
-            int cx = Width / 2, cy = Height / 2;
-
-            // Soft outer glow while active, breathing with the pulse phase
-            if (active && !Theme.HighContrast)
+            var rect = new Rectangle(4, 4 + (Pressed ? 1 : 0), Width - 8, Height - 8);
+            using (var path = Theme.RoundedRect(rect, 6))
+            using (var fill = new SolidBrush(face)) g.FillPath(fill, path);
+            int cy = rect.Top + rect.Height / 2;
+            using (var fill = new SolidBrush(ink))
             {
-                int alpha = (int)(45 + 55 * pulse);
-                using (var glowPath = new GraphicsPath())
+                if (active)
                 {
-                    glowPath.AddEllipse(2, 2, Width - 4, Height - 4);
-                    using (var pgb = new PathGradientBrush(glowPath))
+                    using (var path = Theme.RoundedRect(new Rectangle(23, cy - 5, 10, 10), 2))
+                        g.FillPath(fill, path);
+                }
+                else
+                {
+                    using (var path = new GraphicsPath())
                     {
-                        pgb.CenterColor = Color.FromArgb(alpha, Theme.Cyan);
-                        pgb.SurroundColors = new Color[] { Color.FromArgb(0, Theme.Cyan) };
-                        g.FillPath(pgb, glowPath);
+                        path.AddLine(24, cy - 5, 24, cy + 5);
+                        path.AddLine(24, cy + 5, 33, cy);
+                        path.CloseFigure();
+                        using (var edge = new Pen(ink, 2) { LineJoin = LineJoin.Round })
+                        {
+                            g.FillPath(fill, path);
+                            g.DrawPath(edge, path);
+                        }
                     }
                 }
             }
-
-            int inset = 16 + (pressed ? 2 : 0);
-            var ringRect = new Rectangle(inset, inset, Width - inset * 2, Height - inset * 2);
-
-            if (active)
-            {
-                var gradRect = ringRect;
-                gradRect.Inflate(3, 3);
-                using (var lgb = new LinearGradientBrush(gradRect, Theme.Violet, Theme.Cyan, 45f))
-                using (var pen = new Pen(lgb, 4f))
-                    g.DrawEllipse(pen, ringRect);
-            }
-            else
-            {
-                using (var pen = new Pen(hover ? Theme.RingOffHover : Theme.RingOff, 4f))
-                    g.DrawEllipse(pen, ringRect);
-            }
-
-            // Power glyph: open arc + stem through the gap
-            var glyphColor = active ? Theme.TextPrimary : (hover ? Theme.TextSecondary : Theme.TextDim);
-            using (var pen = new Pen(glyphColor, 3f))
-            {
-                pen.StartCap = LineCap.Round;
-                pen.EndCap = LineCap.Round;
-                int r = 20;
-                var arcRect = new Rectangle(cx - r, cy - r + 3, r * 2, r * 2);
-                g.DrawArc(pen, arcRect, 300, 300);
-                g.DrawLine(pen, cx, cy - r - 5, cx, cy - 2);
-            }
+            using (var font = new Font("Segoe UI Semibold", 14, GraphicsUnit.Pixel))
+                Theme.DrawText(g, Text, font, ink, new Rectangle(40, rect.Y, 100, rect.Height), false);
         }
     }
 
@@ -760,6 +939,7 @@ namespace MouseJigglerApp
                 if (v == val) return;
                 val = v;
                 Invalidate();
+                if (IsHandleCreated) AccessibilityNotifyClients(AccessibleEvents.ValueChange, -1);
                 if (ValueChanged != null) ValueChanged(this, EventArgs.Empty);
             }
         }
@@ -767,11 +947,15 @@ namespace MouseJigglerApp
         public int Minimum { get { return min; } set { min = value; Value = val; } }
         public int Maximum { get { return max; } set { max = value; Value = val; } }
 
-        private const int ZoneW = 32;
+        private const int ZoneW = 36;
+        public string Unit;
+        public string DisplayValue { get { return val + " " + Unit; } }
 
         public Stepper()
         {
-            Size = new Size(120, 30);
+            Size = new Size(154, 34);
+            AccessibleRole = AccessibleRole.SpinButton;
+            Cursor = Cursors.Default;
             repeat = new Timer { Interval = 400 };
             repeat.Tick += delegate
             {
@@ -790,18 +974,27 @@ namespace MouseJigglerApp
                 else if (repeatCount > 10) step = 5;
             }
             Value = val + dir * step;
+            if (val == min || val == max)
+            {
+                hoverZone = 0;
+                Cursor = Cursors.Default;
+                StopRepeat();
+            }
         }
 
         private int ZoneAt(int x)
         {
-            if (x < ZoneW) return 1;
-            if (x >= Width - ZoneW) return 2;
+            if (x < 0 || x >= Width) return 0;
+            if (x < ZoneW && val > min) return 1;
+            if (x >= Width - ZoneW && val < max) return 2;
             return 0;
         }
 
         protected override void OnMouseMove(MouseEventArgs e)
         {
-            int z = ZoneAt(e.X);
+            int z = ClientRectangle.Contains(e.Location) ? ZoneAt(e.X) : 0;
+            if (repeat.Enabled && z != (repeatDir < 0 ? 1 : 2)) StopRepeat();
+            Cursor = z == 0 ? Cursors.Default : Cursors.Hand;
             if (z != hoverZone) { hoverZone = z; Invalidate(); }
             base.OnMouseMove(e);
         }
@@ -816,20 +1009,40 @@ namespace MouseJigglerApp
 
         protected override void OnMouseDown(MouseEventArgs e)
         {
+            if (e.Button != MouseButtons.Left) return;
             int z = ZoneAt(e.X);
             if (z == 0) return;
             repeatDir = (z == 1) ? -1 : 1;
             repeatCount = 0;
-            Step(repeatDir);
             repeat.Interval = 400;
             repeat.Start();
+            Step(repeatDir);
             base.OnMouseDown(e);
+        }
+
+        protected override void OnMouseCaptureChanged(EventArgs e)
+        {
+            if (!Capture) StopRepeat();
+            base.OnMouseCaptureChanged(e);
         }
 
         protected override void OnMouseUp(MouseEventArgs e)
         {
             StopRepeat();
             base.OnMouseUp(e);
+        }
+
+        protected override bool IsInputKey(Keys keyData)
+        {
+            return keyData == Keys.Up || keyData == Keys.Right || keyData == Keys.Down ||
+                keyData == Keys.Left || base.IsInputKey(keyData);
+        }
+
+        protected override void OnKeyDown(KeyEventArgs e)
+        {
+            if (e.KeyData == Keys.Up || e.KeyData == Keys.Right) { Value++; e.Handled = true; }
+            if (e.KeyData == Keys.Down || e.KeyData == Keys.Left) { Value--; e.Handled = true; }
+            base.OnKeyDown(e);
         }
 
         private void StopRepeat()
@@ -847,86 +1060,93 @@ namespace MouseJigglerApp
         protected override void PaintSurface(Graphics g)
         {
             g.SmoothingMode = SmoothingMode.AntiAlias;
-            g.Clear(Theme.Surface);
+            g.Clear(Theme.Panel);
 
-            var body = new Rectangle(0, 0, Width - 1, Height - 1);
-            using (var path = Theme.RoundedRect(body, 8))
+            var body = new Rectangle(1, 1, Width - 3, Height - 3);
+            using (var path = Theme.RoundedRect(body, 6))
             {
-                using (var b = new SolidBrush(Theme.Panel)) g.FillPath(b, path);
-
-                if (hoverZone == 1)
-                    using (var hb = new SolidBrush(Theme.PanelHover))
-                    using (var hp = Theme.RoundedRectSides(new Rectangle(0, 0, ZoneW, Height - 1), 8, true, false))
-                        g.FillPath(hb, hp);
-                if (hoverZone == 2)
-                    using (var hb = new SolidBrush(Theme.PanelHover))
-                    using (var hp = Theme.RoundedRectSides(new Rectangle(Width - 1 - ZoneW, 0, ZoneW, Height - 1), 8, false, true))
-                        g.FillPath(hb, hp);
-
-                using (var pen = new Pen(Theme.PanelBorder, 1f)) g.DrawPath(pen, path);
+                using (var b = new SolidBrush(Theme.Input)) g.FillPath(b, path);
+                if (hoverZone != 0)
+                {
+                    var zone = new Rectangle(hoverZone == 1 ? body.Left : body.Right - ZoneW, body.Top, ZoneW, body.Height);
+                    using (var b = new SolidBrush(Pressed ? Theme.InputBorder : Theme.PanelHover))
+                    using (var end = Theme.RoundedRectSides(zone, 6, hoverZone == 1, hoverZone == 2))
+                        g.FillPath(b, end);
+                }
+                using (var pen = new Pen(Theme.InputBorder))
+                {
+                    g.DrawPath(pen, path);
+                    g.DrawLine(pen, ZoneW, 2, ZoneW, Height - 3);
+                    g.DrawLine(pen, Width - ZoneW - 1, 2, Width - ZoneW - 1, Height - 3);
+                }
             }
 
             int cy = Height / 2;
-            using (var pen = new Pen(Theme.TextSecondary, 1.7f))
+            using (var pen = new Pen(val == min && !Theme.HighContrast ? Theme.InputBorder : Theme.TextPrimary, 1.5f))
             {
-                pen.StartCap = LineCap.Round;
-                pen.EndCap = LineCap.Round;
                 int mc = ZoneW / 2;
                 g.DrawLine(pen, mc - 5, cy, mc + 5, cy);
+                pen.Color = val == max && !Theme.HighContrast ? Theme.InputBorder : Theme.TextPrimary;
                 int pc = Width - ZoneW / 2;
                 g.DrawLine(pen, pc - 5, cy, pc + 5, cy);
                 g.DrawLine(pen, pc, cy - 5, pc, cy + 5);
             }
-
-            using (var f = new Font("Segoe UI Semibold", 9.5f))
-            using (var b = new SolidBrush(Theme.TextPrimary))
-            using (var sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center })
-            {
-                g.DrawString(val.ToString(), f, b,
-                    new Rectangle(ZoneW, 0, Width - ZoneW * 2, Height), sf);
-            }
+            using (var font = new Font("Segoe UI Semibold", 13, GraphicsUnit.Pixel))
+                Theme.DrawText(g, DisplayValue, font, Theme.TextPrimary,
+                    new Rectangle(ZoneW, 0, Width - ZoneW * 2, Height), true);
         }
     }
 
-    // ---- Rounded pill button (hotkey capture) ----
-    class PillButton : CustomControl
+    class ShortcutButton : CustomControl
     {
-        private bool hover;
-
-        public PillButton()
+        public bool Capturing;
+        public ShortcutButton() { Size = new Size(154, 34); }
+        protected override void OnTextChanged(EventArgs e)
         {
-            Size = new Size(120, 30);
-            Cursor = Cursors.Hand;
+            Invalidate();
+            if (IsHandleCreated) AccessibilityNotifyClients(AccessibleEvents.ValueChange, -1);
+            base.OnTextChanged(e);
         }
-
-        protected override void OnMouseEnter(EventArgs e) { hover = true;  Invalidate(); base.OnMouseEnter(e); }
-        protected override void OnMouseLeave(EventArgs e) { hover = false; Invalidate(); base.OnMouseLeave(e); }
-        protected override void OnTextChanged(EventArgs e) { Invalidate(); base.OnTextChanged(e); }
 
         protected override void PaintSurface(Graphics g)
         {
             g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.Clear(Theme.Panel);
+            var body = new Rectangle(1, 1, Width - 3, Height - 3);
+            using (var path = Theme.RoundedRect(body, 6))
+            {
+                using (var b = new SolidBrush(Hover || Pressed ? Theme.PanelHover : Theme.Input)) g.FillPath(b, path);
+                using (var pen = new Pen(Capturing ? Theme.Violet : Theme.InputBorder, Capturing ? 2f : 1f))
+                    g.DrawPath(pen, path);
+            }
+
+            using (var font = new Font("Segoe UI", 13, GraphicsUnit.Pixel))
+            {
+                string display = Text.Replace("+", " + ");
+                bool shortCombo = !Capturing && Theme.TextWidth(g, display, font) < Width - 34;
+                if (shortCombo)
+                    Theme.DrawGlyph(g, "\uE70F", 14, Theme.TextSecondary, Width - 19, Height / 2);
+                Theme.DrawText(g, shortCombo ? display : Text, font, Theme.TextPrimary,
+                    new Rectangle(4, 0, Width - (shortCombo ? 32 : 8), Height), true);
+            }
+        }
+    }
+
+    class HelpButton : CustomControl
+    {
+        public HelpButton()
+        {
+            Size = new Size(88, 32);
+            Text = AccessibleName = "Shortcuts";
+        }
+        protected override void PaintSurface(Graphics g)
+        {
             g.Clear(Theme.Surface);
-
-            var body = new Rectangle(0, 0, Width - 1, Height - 1);
-            using (var path = Theme.RoundedRect(body, 8))
-            {
-                using (var b = new SolidBrush(hover ? Theme.PanelHover : Theme.Panel)) g.FillPath(b, path);
-                using (var pen = new Pen(Theme.PanelBorder, 1f)) g.DrawPath(pen, path);
-            }
-
-            using (var f = new Font("Segoe UI", 8.75f))
-            using (var b = new SolidBrush(hover ? Theme.TextPrimary : Theme.TextSecondary))
-            using (var sf = new StringFormat
-            {
-                Alignment = StringAlignment.Center,
-                LineAlignment = StringAlignment.Center,
-                Trimming = StringTrimming.EllipsisCharacter,
-                FormatFlags = StringFormatFlags.NoWrap
-            })
-            {
-                g.DrawString(Text, f, b, new Rectangle(4, 0, Width - 8, Height), sf);
-            }
+            using (var font = new Font("Segoe UI Semibold", 12,
+                Hover ? FontStyle.Underline : FontStyle.Regular, GraphicsUnit.Pixel))
+                Theme.DrawText(g, Text, font, Theme.HighContrast ? Theme.TextPrimary : Theme.Violet,
+                    new Rectangle(22, 0, Width - 22, Height), true);
+            Theme.DrawGlyph(g, "\uE765", 16, Theme.HighContrast ? Theme.TextPrimary : Theme.Violet, 12, Height / 2);
         }
     }
 
@@ -946,16 +1166,24 @@ namespace MouseJigglerApp
             {
                 if (isChecked == value) return;
                 isChecked = value;
-                anim.Start();
+                if (IsHandleCreated && Visible && Theme.MotionAllowed)
+                    anim.Start();
+                else
+                {
+                    pos = value ? 1 : 0;
+                    anim.Stop();
+                }
                 Invalidate();
+                if (IsHandleCreated) AccessibilityNotifyClients(AccessibleEvents.StateChange, -1);
                 if (CheckedChanged != null) CheckedChanged(this, EventArgs.Empty);
             }
         }
 
         public ToggleSwitch()
         {
-            Size = new Size(46, 24);
-            Cursor = Cursors.Hand;
+            Size = new Size(46, 32);
+            AccessibleRole = AccessibleRole.CheckButton;
+            Click += delegate { Checked = !Checked; };
             anim = new Timer { Interval = 15 };
             anim.Tick += delegate
             {
@@ -967,12 +1195,6 @@ namespace MouseJigglerApp
             };
         }
 
-        protected override void OnClick(EventArgs e)
-        {
-            Checked = !Checked;
-            base.OnClick(e);
-        }
-
         protected override void Dispose(bool disposing)
         {
             if (disposing) anim.Dispose();
@@ -982,34 +1204,28 @@ namespace MouseJigglerApp
         protected override void PaintSurface(Graphics g)
         {
             g.SmoothingMode = SmoothingMode.AntiAlias;
-            g.Clear(Theme.Surface);
+            g.Clear(Theme.Panel);
 
-            var body = new Rectangle(0, 0, Width - 1, Height - 1);
-            using (var path = Theme.RoundedRect(body, (Height - 1) / 2))
+            var track = new Rectangle(3, 6, 40, 20);
+            var edge = Hover ? Theme.RingOffHover : Theme.RingOff;
+            using (var path = Theme.RoundedRect(track, 10))
             {
-                // Off-gray track, with the accent gradient fading in as the thumb travels
-                using (var off = new SolidBrush(Theme.RingOff)) g.FillPath(off, path);
-                if (Theme.HighContrast)
+                if (isChecked || Theme.HighContrast)
                 {
-                    using (var on = new SolidBrush(isChecked ? SystemColors.Highlight : Theme.RingOff))
-                        g.FillPath(on, path);
+                    using (var b = new SolidBrush(isChecked ? Theme.Violet : Theme.RingOff))
+                        g.FillPath(b, path);
                 }
-                else if (pos > 0.01f)
+                else
                 {
-                    int a = (int)(255 * pos);
-                    using (var lgb = new LinearGradientBrush(body,
-                        Color.FromArgb(a, Theme.Violet), Color.FromArgb(a, Theme.Cyan), 0f))
-                        g.FillPath(lgb, path);
+                    using (var b = new SolidBrush(Hover ? Theme.PanelHover : Theme.Input)) g.FillPath(b, path);
+                    using (var pen = new Pen(edge, 1.25f)) g.DrawPath(pen, path);
                 }
             }
-
-            int thumbD = Height - 7;
-            float travel = Width - thumbD - 7;
-            float tx = 3 + pos * travel;
-            var thumb = Theme.HighContrast
-                ? (isChecked ? SystemColors.HighlightText : SystemColors.Window) : Theme.ToggleThumb;
+            float r = Hover || Pressed ? 7 : 6;
+            float cx = 13 + pos * 20;
+            var thumb = isChecked ? Theme.ToggleThumb : (Theme.HighContrast ? SystemColors.Window : edge);
             using (var b = new SolidBrush(thumb))
-                g.FillEllipse(b, tx, 3, thumbD, thumbD);
+                g.FillEllipse(b, cx - r, Height / 2 - r, r * 2, r * 2);
         }
     }
 
@@ -1233,17 +1449,23 @@ namespace MouseJigglerApp
         private const string RunValue  = "MouseJiggler";
 
         private const int TitleBarHeight = 44;
+        private const int Inset = 16;
+        private const int MovementRow = 48, PreferenceRow = 42;
+        private readonly Rectangle banner, movement, preferences;
+        private readonly Bitmap artwork;
+        private readonly ToolTip tips = new ToolTip();
 
         // ---- UI ----
         private readonly Timer timer;
         private readonly Timer animTimer;
         private readonly Timer placementSaveTimer;
-        private readonly Label status;
+        private readonly ThemedLabel status, summary;
         private readonly PowerButton powerButton;
         private readonly Stepper intervalBox;
         private readonly Stepper distanceBox;
-        private readonly PillButton hotkeyButton;
+        private readonly ShortcutButton hotkeyButton;
         private readonly ToggleSwitch startupCheck;
+        private readonly ToggleSwitch launchJigglingCheck;
         private readonly ToggleSwitch topMostCheck;
         private readonly ToggleSwitch idleCheck;
         private readonly ToggleSwitch awakeCheck;
@@ -1260,12 +1482,14 @@ namespace MouseJigglerApp
         private uint hotkeyMods = MOD_CONTROL | MOD_ALT;
         private Keys hotkeyKey  = Keys.J;
         private bool capturingHotkey = false;
+        private string shortcutBeforeCapture;
         private bool hotkeyRegistered = false;
         private bool recoveryHotkeyRegistered = false;
         private ToolStripMenuItem recoveryHintItem;
 
         // ---- Startup behavior ----
         private bool startHidden = false;
+        private bool startJigglingOnLaunch = false;
         private bool alwaysOnTop = true;
         private bool pauseWhenActive = true;
         private bool keepAwake = true;
@@ -1310,7 +1534,18 @@ namespace MouseJigglerApp
 
         public MainForm(bool silent) : this(silent, false) { }
 
-        public MainForm(bool silent, bool background)
+        internal bool IsJiggling { get { return timer.Enabled; } }
+        internal NotifyIcon TrayIcon { get { return tray; } }
+        private bool automaticUpdates = true;
+        internal bool AutomaticUpdates
+        {
+            get { return automaticUpdates; }
+            set { automaticUpdates = value; SaveSettings(); }
+        }
+
+        public MainForm(bool silent, bool background) : this(silent, background, false) { }
+
+        internal MainForm(bool silent, bool background, bool afterUpdate)
         {
             Theme.Refresh();
             LoadSettings();
@@ -1326,7 +1561,11 @@ namespace MouseJigglerApp
             MaximizeBox = false;
             // WM_NCCALCSIZE makes the whole window client area. ClientSize would
             // otherwise add the hidden standard frame when calculating Size.
-            Size = new Size(300, 590);
+            Size = new Size(400, 656);
+            int contentWidth = Width - Inset * 2;
+            banner = new Rectangle(Inset, TitleBarHeight + 2, contentWidth, 138);
+            movement = new Rectangle(Inset, banner.Bottom + 38, contentWidth, 3 * MovementRow);
+            preferences = new Rectangle(Inset, movement.Bottom + 38, contentWidth, 5 * PreferenceRow);
             compactWindowSize = Size;
             TopMost = alwaysOnTop;
             BackColor = Theme.Bg;
@@ -1344,90 +1583,61 @@ namespace MouseJigglerApp
                 savedLocation = Location;
             }
 
-            // App icon (taskbar / Alt+Tab)
-            var appIcon = LoadAppIcon();
+            // Use the icon inside this executable even when it's moved by itself.
+            var appIcon = LoadAppIcon(32);
             if (appIcon != null) Icon = appIcon;
+            using (var largeIcon = LoadAppIcon(128))
+                if (largeIcon != null) artwork = largeIcon.ToBitmap();
 
-            // -- Title bar buttons --
-            var minButton = new TitleButton(false) { Location = new Point(Width - 82, 7) };
+            var minButton = new TitleButton(false) { Location = new Point(Width - 93, 1) };
             minButton.Click += delegate { WindowState = FormWindowState.Minimized; };
             Controls.Add(minButton);
-
-            var closeButton = new TitleButton(true) { Location = new Point(Width - 44, 7) };
+            var closeButton = new TitleButton(true) { Location = new Point(Width - 47, 1) };
             closeButton.Click += delegate { SaveSettings(); Hide(); };
+            tips.SetToolTip(closeButton, "Hide in the system tray");
             Controls.Add(closeButton);
 
-            // -- Power button --
-            powerButton = new PowerButton
-            {
-                Size = new Size(136, 136),
-                Location = new Point((Width - 136) / 2, 58)
+            status = new ThemedLabel {
+                Kind = LabelKind.Status, Text = "Idle", AccessibleRole = AccessibleRole.StatusBar,
+                Font = new Font("Segoe UI Semibold", 26, GraphicsUnit.Pixel),
+                Bounds = new Rectangle(banner.Left + 18, banner.Top + 12, 154, 38)
             };
+            summary = new ThemedLabel {
+                Kind = LabelKind.Summary, Font = new Font("Segoe UI", 14, GraphicsUnit.Pixel),
+                Bounds = new Rectangle(banner.Left + 18, banner.Top + 50, 190, 22)
+            };
+            Controls.Add(status);
+            Controls.Add(summary);
+            powerButton = new PowerButton { Location = new Point(banner.Left + 16, banner.Top + 80) };
             powerButton.Click += delegate { Toggle(); };
             Controls.Add(powerButton);
 
-            status = new ThemedLabel
-            {
-                Text = "IDLE",
-                Font = new Font("Segoe UI Semibold", 13f),
-                ForeColor = Theme.TextDim,
-                BackColor = Theme.Bg,
-                TextAlign = ContentAlignment.MiddleCenter,
-                Size = new Size(Width - 2, 28),
-                Location = new Point(1, 198)
-            };
-            Controls.Add(status);
-
-            // -- Settings rows --
-            int rowY = 254;
-            int rowH = 40;
-            int labelX = 26;
-            int controlX = Width - 26 - 120;
-
-            AddRowLabel("Interval (s)", labelX, rowY, rowH);
-            intervalBox = new Stepper
-            {
-                Minimum = 1,
-                Maximum = 600,
-                Location = new Point(controlX, rowY + (rowH - 30) / 2)
-            };
-            intervalBox.Value = pendingInterval;
+            AddHeading("Movement", movement);
+            intervalBox = new Stepper { Minimum = 1, Maximum = 600, Unit = "s", Value = pendingInterval };
+            distanceBox = new Stepper { Minimum = 1, Maximum = 10000, Unit = "px", Value = pendingDistance };
+            timer = new Timer { Interval = intervalBox.Value * 1000 };
+            timer.Tick += delegate { Nudge(); };
             intervalBox.ValueChanged += delegate
             {
                 timer.Interval = intervalBox.Value * 1000;
+                UpdateSummary();
                 SaveSettings();
             };
-            Controls.Add(intervalBox);
-
-            rowY += rowH;
-            AddRowLabel("Distance (px)", labelX, rowY, rowH);
-            distanceBox = new Stepper
-            {
-                Minimum = 1,
-                Maximum = 10000,
-                Location = new Point(controlX, rowY + (rowH - 30) / 2)
-            };
-            distanceBox.Value = pendingDistance;
-            distanceBox.ValueChanged += delegate { SaveSettings(); };
-            Controls.Add(distanceBox);
-
-            rowY += rowH;
-            AddRowLabel("Hotkey", labelX, rowY, rowH);
-            hotkeyButton = new PillButton
-            {
-                Text = FormatHotkey(hotkeyMods, hotkeyKey),
-                Location = new Point(controlX, rowY + (rowH - 30) / 2)
-            };
+            distanceBox.ValueChanged += delegate { UpdateSummary(); SaveSettings(); };
+            UpdateSummary();
+            hotkeyButton = new ShortcutButton { Text = FormatHotkey(hotkeyMods, hotkeyKey) };
             hotkeyButton.Click += delegate { BeginCaptureHotkey(); };
-            Controls.Add(hotkeyButton);
-
-            rowY += rowH;
-            AddRowLabel("Start with Windows", labelX, rowY, rowH);
-            startupCheck = new ToggleSwitch
-            {
-                Location = new Point(Width - 26 - 46, rowY + (rowH - 24) / 2)
+            hotkeyButton.LostFocus += delegate { if (capturingHotkey) CancelCapture(); };
+            hotkeyButton.TextChanged += delegate {
+                tips.SetToolTip(hotkeyButton, hotkeyButton.Text + "\n" + hotkeyButton.AccessibleDescription);
             };
-            startupCheck.Checked = IsStartupEnabled();
+
+            AddRow(movement, 0, "\uE916", "Interval", intervalBox, "Time between nudges, from 1 to 600 seconds.");
+            AddRow(movement, 1, "\uE8B0", "Distance", distanceBox, "Distance per nudge, from 1 to 10,000 pixels.");
+            AddRow(movement, 2, "\uE765", "Toggle hotkey", hotkeyButton, "Change the global shortcut to start or stop jiggling.");
+
+            AddHeading("Preferences", preferences);
+            startupCheck = new ToggleSwitch { Checked = IsStartupEnabled() };
             startupCheck.CheckedChanged += delegate
             {
                 try { SetStartupEnabled(startupCheck.Checked); }
@@ -1437,74 +1647,67 @@ namespace MouseJigglerApp
                         "Mouse Jiggler", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 }
             };
-            Controls.Add(startupCheck);
-
-            rowY += rowH;
-            AddRowLabel("Always on top", labelX, rowY, rowH);
-            topMostCheck = new ToggleSwitch
+            launchJigglingCheck = new ToggleSwitch { Checked = startJigglingOnLaunch };
+            launchJigglingCheck.CheckedChanged += delegate
             {
-                Location = new Point(Width - 26 - 46, rowY + (rowH - 24) / 2)
+                startJigglingOnLaunch = launchJigglingCheck.Checked;
+                SaveSettings();
             };
-            topMostCheck.Checked = alwaysOnTop;
+            topMostCheck = new ToggleSwitch { Checked = alwaysOnTop };
             topMostCheck.CheckedChanged += delegate
             {
                 alwaysOnTop = topMostCheck.Checked;
                 TopMost = alwaysOnTop;
                 SaveSettings();
             };
-            Controls.Add(topMostCheck);
-
-            rowY += rowH;
-            AddRowLabel("Pause when active", labelX, rowY, rowH);
-            idleCheck = new ToggleSwitch
-            {
-                Location = new Point(Width - 26 - 46, rowY + (rowH - 24) / 2)
-            };
-            idleCheck.Checked = pauseWhenActive;
+            idleCheck = new ToggleSwitch { Checked = pauseWhenActive };
             idleCheck.CheckedChanged += delegate
             {
                 pauseWhenActive = idleCheck.Checked;
                 SaveSettings();
             };
-            Controls.Add(idleCheck);
-
-            rowY += rowH;
-            AddRowLabel("Keep screen awake", labelX, rowY, rowH);
-            awakeCheck = new ToggleSwitch
-            {
-                Location = new Point(Width - 26 - 46, rowY + (rowH - 24) / 2)
-            };
-            awakeCheck.Checked = keepAwake;
+            awakeCheck = new ToggleSwitch { Checked = keepAwake };
             awakeCheck.CheckedChanged += delegate
             {
                 keepAwake = awakeCheck.Checked;
                 ApplyExecutionState();
                 SaveSettings();
             };
-            Controls.Add(awakeCheck);
+            AddRow(preferences, 0, "Windows", "Start with Windows", startupCheck,
+                "Open Mouse Jiggler in the system tray when you sign in.");
+            AddRow(preferences, 1, "\uE945", "Start jiggling on launch", launchJigglingCheck,
+                "Start movement automatically the next time the app opens.");
+            AddRow(preferences, 2, "\uE718", "Always on top", topMostCheck,
+                "Keep this window above other windows.");
+            AddRow(preferences, 3, "\uE769", "Pause while I\u2019m active", idleCheck,
+                "Wait for a full interval without mouse or keyboard input before nudging.");
+            AddRow(preferences, 4, "\uE7F4", "Keep screen awake", awakeCheck,
+                "Prevent sleep and keep the display on while jiggling.");
 
-            var hint = new ThemedLabel
-            {
-                Text = "Alt + arrows: move  ·  Ctrl + Alt + Home: recover\nClose hides to tray  ·  right-click tray to quit",
-                Tag = "Hint",
-                ForeColor = Theme.TextDim,
-                BackColor = Theme.Bg,
-                Font = new Font("Segoe UI", 8f),
-                Location = new Point(1, Height - 50),
-                Size = new Size(Width - 2, 40),
-                TextAlign = ContentAlignment.MiddleCenter
+            var hint = new ThemedLabel {
+                Kind = LabelKind.Hint, Glyph = "\uE946",
+                Text = "Closing hides the app in the tray.",
+                Font = new Font("Segoe UI", 12, GraphicsUnit.Pixel),
+                Bounds = new Rectangle(Inset, preferences.Bottom + 5, 265, 32)
             };
+            tips.SetToolTip(hint, "To quit, right-click the tray icon and choose Exit.");
             Controls.Add(hint);
+            var help = new HelpButton { Location = new Point(preferences.Right - 88, hint.Top) };
+            help.Click += delegate {
+                MessageBox.Show(this,
+                    "Start or stop jiggling\n" + hotkeyButton.Text +
+                    "\n\nMove to another monitor\nAlt + arrow key" +
+                    "\n\nShow on this monitor\n" + (recoveryHotkeyRegistered ? "Ctrl + Alt + Home" : "Double-click the tray icon") +
+                    "\n\nTo quit, right-click the tray icon and choose Exit.",
+                    "Mouse Jiggler shortcuts", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            };
+            Controls.Add(help);
 
-            timer = new Timer { Interval = intervalBox.Value * 1000 };
-            timer.Tick += delegate { Nudge(); };
-
-            // Breathes the power-button glow while jiggling
-            animTimer = new Timer { Interval = 33 };
+            animTimer = new Timer { Interval = 50 };
             animTimer.Tick += delegate
             {
-                pulsePhase += 0.07;
-                powerButton.Pulse = (float)(0.5 + 0.5 * Math.Sin(pulsePhase));
+                pulsePhase += 0.11;
+                status.AnimateDot((float)(0.5 + 0.5 * Math.Sin(pulsePhase)));
             };
 
             // Shell monitor moves need persistence too; coalesce move events
@@ -1526,12 +1729,9 @@ namespace MouseJigglerApp
             trayMenu.Items.Add(new ToolStripSeparator());
             trayMenu.Items.Add(exitItem);
 
-            trayIconOn  = MakeTrayIcon(true);
-            trayIconOff = MakeTrayIcon(false);
-
             tray = new NotifyIcon
             {
-                Icon = trayIconOff ?? appIcon ?? SystemIcons.Application,
+                Icon = appIcon ?? SystemIcons.Application,
                 Text = "Mouse Jiggler (OFF)",
                 Visible = true,
                 ContextMenuStrip = trayMenu
@@ -1545,9 +1745,13 @@ namespace MouseJigglerApp
                 RegisterWindowHotkeys();
             }
 
-            // Load waits until the first visible show. Start here so a silent
-            // launch jiggles immediately and later showing it cannot retoggle.
-            if (silent) Toggle();
+            // Opening the app, including Windows startup, is idle by default.
+            // Only an explicit saved opt-in starts movement; Stream Deck's
+            // background launch always stays idle before its requested toggle.
+            if (!afterUpdate)
+            {
+                if (startJigglingOnLaunch && !background) Toggle();
+            }
             if (Program.StreamDeckEnabled) StartStreamDeckServer();
         }
 
@@ -1664,7 +1868,21 @@ namespace MouseJigglerApp
         protected override void OnSizeChanged(EventArgs e)
         {
             base.OnSizeChanged(e);
+            UpdateAnimation();
             if (themeReady && !backdropEnabled && Width > 0 && Height > 0) SetOpaqueRegion();
+        }
+
+        protected override void OnVisibleChanged(EventArgs e)
+        {
+            base.OnVisibleChanged(e);
+            UpdateAnimation();
+        }
+
+        private void UpdateAnimation()
+        {
+            if (!themeReady || Disposing || IsDisposed) return;
+            animTimer.Enabled = timer.Enabled && Visible && WindowState == FormWindowState.Normal && Theme.MotionAllowed;
+            if (!animTimer.Enabled) status.Pulse = timer.Enabled ? 0.5f : 0f;
         }
 
         protected override void OnHandleCreated(EventArgs e)
@@ -1685,15 +1903,25 @@ namespace MouseJigglerApp
 
         private void ApplyTheme()
         {
+            UpdateAnimation();
             ApplyBackdrop();
             BackColor = Theme.Bg;
             foreach (Control control in Controls)
             {
-                control.BackColor = Theme.Bg;
-                if (control is Label)
-                    control.ForeColor = control == status
-                        ? (timer.Enabled ? Theme.Cyan : Theme.TextDim)
-                        : ((string)control.Tag == "Hint" ? Theme.TextDim : Theme.TextSecondary);
+                var label = control as ThemedLabel;
+                if (label != null)
+                {
+                    label.ForeColor = Theme.TextPrimary;
+                    if (label.Kind == LabelKind.Hint) label.ForeColor = Theme.TextDim;
+                    if (label.Kind == LabelKind.Status || label.Kind == LabelKind.Summary)
+                    {
+                        label.Active = timer.Enabled;
+                        if (!Theme.HighContrast) label.ForeColor = label.Kind == LabelKind.Status
+                            ? Color.White : Color.FromArgb(235, 234, 255);
+                    }
+                }
+                control.BackColor = movement.Contains(control.Bounds) || preferences.Contains(control.Bounds)
+                    ? Theme.Panel : (banner.Contains(control.Bounds) ? Theme.Banner(timer.Enabled) : Theme.Bg);
                 control.Invalidate();
             }
             var menu = tray.ContextMenuStrip;
@@ -1712,18 +1940,46 @@ namespace MouseJigglerApp
             Invalidate(true);
         }
 
-        private void AddRowLabel(string text, int x, int y, int rowH)
+        private void UpdateSummary()
         {
-            Controls.Add(new ThemedLabel
-            {
-                Text = text,
-                ForeColor = Theme.TextSecondary,
-                BackColor = Theme.Bg,
-                Font = new Font("Segoe UI", 9.25f),
-                Location = new Point(x, y),
-                Size = new Size(120, rowH),
-                TextAlign = ContentAlignment.MiddleLeft
+            summary.Text = distanceBox.DisplayValue + " every " + intervalBox.Value +
+                (intervalBox.Value == 1 ? " second" : " seconds");
+        }
+
+        private void AddHeading(string text, Rectangle group)
+        {
+            Controls.Add(new ThemedLabel {
+                Text = text, Kind = LabelKind.Heading, Font = new Font("Segoe UI Semibold", 15, GraphicsUnit.Pixel),
+                Bounds = new Rectangle(group.Left, group.Top - 31, group.Width, 26)
             });
+        }
+
+        private void AddRow(Rectangle group, int index, string glyph, string text, CustomControl editor, string description)
+        {
+            int height = group == movement ? MovementRow : PreferenceRow;
+            int top = group.Top + index * height;
+            int right = group.Right - (editor is ToggleSwitch ? 12 : 14);
+            editor.Location = new Point(right - editor.Width, top + (height - editor.Height) / 2);
+            editor.AccessibleName = text;
+            editor.AccessibleDescription = description + (editor is Stepper ? " Use the arrow keys to adjust." : "");
+            var label = new ThemedLabel {
+                Text = text, Glyph = glyph, Font = new Font("Segoe UI", 14, GraphicsUnit.Pixel),
+                Bounds = new Rectangle(group.Left + 13, top + 2, editor.Left - group.Left - 29, height - 4)
+            };
+            var toggle = editor as ToggleSwitch;
+            if (toggle != null)
+            {
+                label.Cursor = Cursors.Hand;
+                label.MouseClick += delegate(object sender, MouseEventArgs e) {
+                    if (e.Button != MouseButtons.Left) return;
+                    toggle.Focus();
+                    toggle.Checked = !toggle.Checked;
+                };
+            }
+            tips.SetToolTip(label, description);
+            tips.SetToolTip(editor, description);
+            Controls.Add(label);
+            Controls.Add(editor);
         }
 
         protected override void OnPaintBackground(PaintEventArgs e) { }
@@ -1731,35 +1987,94 @@ namespace MouseJigglerApp
         {
             AlphaSurface.Paint(e.Graphics, ClientSize, PaintForm);
         }
+
         private void PaintForm(Graphics g)
         {
             g.Clear(Theme.Surface);
-            // WM_NCCALCSIZE removes the ordinary frame geometry, but not a frame
-            // extended by DwmExtendFrameIntoClientArea. Keep native shell styles
-            // and Acrylic for the body; cover its native caption with alpha 255.
+            // Extended DWM frames still draw a caption under the client. Keep
+            // this strip opaque to cover the system glyphs in Acrylic mode.
             using (var header = new SolidBrush(Theme.Bg))
                 g.FillRectangle(header, 0, 0, ClientSize.Width, TitleBarHeight);
             g.SmoothingMode = SmoothingMode.AntiAlias;
-
+            g.InterpolationMode = InterpolationMode.HighQualityBicubic;
             using (var outline = Theme.RoundedRect(new Rectangle(0, 0, Width - 1, Height - 1), 8))
             using (var pen = new Pen(Theme.PanelBorder)) g.DrawPath(pen, outline);
 
-            // Logo dot + title
-            var dotRect = new Rectangle(20, 17, 10, 10);
-            using (var lgb = new LinearGradientBrush(dotRect, Theme.Violet, Theme.Cyan, 45f))
-                g.FillEllipse(lgb, dotRect);
+            if (artwork != null) g.DrawImage(artwork, Inset, 10, 24, 24);
+            using (var f = new Font("Segoe UI Semibold", 14, GraphicsUnit.Pixel))
+                Theme.DrawText(g, "Mouse Jiggler", f, Theme.TextPrimary,
+                    new Rectangle(Inset + 29, 0, 230, TitleBarHeight), false);
 
-            using (var f = new Font("Segoe UI Semibold", 9.5f))
-            using (var b = new SolidBrush(Theme.TextSecondary))
-                g.DrawString("Mouse Jiggler", f, b, 38, 13);
+            PaintBanner(g);
+            PaintGroup(g, movement, MovementRow);
+            PaintGroup(g, preferences, PreferenceRow);
+        }
 
-            // Title bar divider
-            using (var pen = new Pen(Theme.TitleDivider, 1f))
-                g.DrawLine(pen, 0, TitleBarHeight, Width, TitleBarHeight);
+        private static void PaintGroup(Graphics g, Rectangle bounds, int rowHeight)
+        {
+            var r = new Rectangle(bounds.Left, bounds.Top, bounds.Width - 1, bounds.Height - 1);
+            using (var path = Theme.RoundedRect(r, 9))
+            using (var fill = new SolidBrush(Theme.Panel))
+            using (var border = new Pen(Theme.PanelBorder))
+            using (var divider = new Pen(Theme.TitleDivider))
+            {
+                g.FillPath(fill, path);
+                g.DrawPath(border, path);
+                for (int y = r.Top + rowHeight; y < r.Bottom; y += rowHeight)
+                    g.DrawLine(divider, r.Left + 15, y, r.Right - 15, y);
+            }
+        }
 
-            // Divider between power section and settings
-            using (var pen = new Pen(Theme.TitleDivider, 1f))
-                g.DrawLine(pen, 26, 240, Width - 26, 240);
+        private void PaintBanner(Graphics g)
+        {
+            bool active = timer.Enabled;
+            var r = new Rectangle(banner.Left, banner.Top, banner.Width - 1, banner.Height - 1);
+            using (var path = Theme.RoundedRect(r, 12))
+            {
+                if (Theme.HighContrast)
+                {
+                    using (var pen = new Pen(Theme.PanelBorder)) g.DrawPath(pen, path);
+                    return;
+                }
+                // The flat left side continues through the separate status,
+                // summary and button windows without a seam.
+                using (var wash = new LinearGradientBrush(r, Theme.Banner(active), Color.White, 0f))
+                {
+                    wash.InterpolationColors = new ColorBlend {
+                        Positions = new float[] { 0, 0.57f, 0.80f, 1 },
+                        Colors = new[] { Theme.Banner(active), Theme.Banner(active),
+                            active ? Color.FromArgb(47, 139, 191) : Color.FromArgb(121, 92, 229),
+                            active ? Color.FromArgb(104, 215, 211) : Color.FromArgb(163, 145, 254) }
+                    };
+                    g.FillPath(wash, path);
+                }
+                var state = g.Save();
+                g.SetClip(path);
+                g.TranslateTransform(r.Left, r.Top);
+                using (var light = new GraphicsPath())
+                {
+                    light.AddEllipse(210, -108, 248, 264);
+                    using (var glow = new PathGradientBrush(light))
+                    {
+                        glow.CenterColor = Color.FromArgb(116, 238, 239, 255);
+                        glow.SurroundColors = new[] { Color.Transparent };
+                        g.FillPath(glow, light);
+                    }
+                }
+                using (var ribbon = new GraphicsPath())
+                using (var fill = new LinearGradientBrush(new Rectangle(160, 0, 210, 138),
+                    Color.FromArgb(0, Color.White), Color.FromArgb(125, 145, 231, 255), 0f))
+                {
+                    ribbon.AddBezier(160, 152, 221, 54, 306, 151, 392, 5);
+                    ribbon.AddLine(392, 5, 392, 152);
+                    ribbon.CloseFigure();
+                    g.FillPath(fill, ribbon);
+                }
+                using (var pen = new Pen(Color.FromArgb(68, Color.White), 1.2f))
+                    g.DrawBezier(pen, 176, 140, 237, 59, 300, 168, 388, 35);
+                if (artwork != null) g.DrawImage(artwork, 216, 5, 128, 128);
+                g.Restore(state);
+            }
         }
 
         // ---- Start-hidden plumbing ----
@@ -1898,11 +2213,17 @@ namespace MouseJigglerApp
 
         private void BeginCaptureHotkey()
         {
-            capturingHotkey = true;
-            hotkeyButton.Text = "Press keys… (Esc cancels)";
-            // Pull focus off the button so it doesn't eat Space/Enter
-            ActiveControl = null;
-            Focus();
+            if (capturingHotkey) { CancelCapture(); return; }
+            hotkeyButton.Focus();
+            shortcutBeforeCapture = hotkeyButton.Text;
+            capturingHotkey = hotkeyButton.Capturing = true;
+            hotkeyButton.Text = "Press keys or Esc";
+        }
+
+        private void CancelCapture()
+        {
+            capturingHotkey = hotkeyButton.Capturing = false;
+            hotkeyButton.Text = shortcutBeforeCapture;
         }
 
         protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
@@ -1919,8 +2240,7 @@ namespace MouseJigglerApp
 
                 if (k == Keys.Escape)
                 {
-                    capturingHotkey = false;
-                    hotkeyButton.Text = FormatHotkey(hotkeyMods, hotkeyKey);
+                    CancelCapture();
                     return true;
                 }
 
@@ -1949,9 +2269,10 @@ namespace MouseJigglerApp
 
                 hotkeyMods = m;
                 hotkeyKey  = k;
-                capturingHotkey = false;
+                capturingHotkey = hotkeyButton.Capturing = false;
                 SaveSettings();
                 RegisterAppHotkey();
+                hotkeyButton.Focus();
                 return true;
             }
 
@@ -2017,7 +2338,8 @@ namespace MouseJigglerApp
 
             if (m.Msg == WM_HOTKEY && m.WParam.ToInt32() == HOTKEY_ID)
             {
-                Toggle();
+                if (capturingHotkey) CancelCapture();
+                else Toggle();
             }
             else if (m.Msg == WM_HOTKEY && m.WParam.ToInt32() == RECOVERY_HOTKEY_ID)
             {
@@ -2099,6 +2421,8 @@ namespace MouseJigglerApp
                     object ot = key.GetValue("AlwaysOnTop");
                     object pa = key.GetValue("PauseWhenActive");
                     object ka = key.GetValue("KeepAwake");
+                    object jl = key.GetValue("StartJigglingOnLaunch");
+                    object au = key.GetValue("AutomaticUpdates");
                     object wx = key.GetValue("WindowX");
                     object wy = key.GetValue("WindowY");
                     if (iv is int)        { pendingInterval = (int)iv; }
@@ -2108,6 +2432,8 @@ namespace MouseJigglerApp
                     if (ot is int)        { alwaysOnTop = (int)ot != 0; }
                     if (pa is int)        { pauseWhenActive = (int)pa != 0; }
                     if (ka is int)        { keepAwake = (int)ka != 0; }
+                    if (jl is int)        { startJigglingOnLaunch = (int)jl == 1; }
+                    if (au is int)        { automaticUpdates = (int)au != 0; }
                     if (wx is int && wy is int)
                     {
                         savedLocation = new Point((int)wx, (int)wy);
@@ -2135,6 +2461,8 @@ namespace MouseJigglerApp
                     key.SetValue("AlwaysOnTop", alwaysOnTop ? 1 : 0, RegistryValueKind.DWord);
                     key.SetValue("PauseWhenActive", pauseWhenActive ? 1 : 0, RegistryValueKind.DWord);
                     key.SetValue("KeepAwake", keepAwake ? 1 : 0, RegistryValueKind.DWord);
+                    key.SetValue("StartJigglingOnLaunch", startJigglingOnLaunch ? 1 : 0, RegistryValueKind.DWord);
+                    key.SetValue("AutomaticUpdates", automaticUpdates ? 1 : 0, RegistryValueKind.DWord);
                     if (hasSavedLocation)
                     {
                         key.SetValue("WindowX", savedLocation.X, RegistryValueKind.DWord);
@@ -2178,23 +2506,24 @@ namespace MouseJigglerApp
         }
 
         // ---- Icon ----
-        private static Icon LoadAppIcon()
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        private static extern uint PrivateExtractIcons(string path, int index, int cx, int cy,
+            out IntPtr icon, IntPtr iconId, uint count, uint flags);
+
+        private static Icon LoadAppIcon(int size)
         {
-            try
-            {
-                string exeDir = Path.GetDirectoryName(Application.ExecutablePath) ?? "";
-                string icoPath = Path.Combine(exeDir, "MouseJiggler.ico");
-                if (File.Exists(icoPath)) return new Icon(icoPath);
-            }
-            catch { /* fall through */ }
-            try { return Icon.ExtractAssociatedIcon(Application.ExecutablePath); }
-            catch { return null; }
+            IntPtr handle;
+            if (PrivateExtractIcons(Application.ExecutablePath, 0, size, size, out handle,
+                IntPtr.Zero, 1, 0) != 1 || handle == IntPtr.Zero) return null;
+            try { return (Icon)Icon.FromHandle(handle).Clone(); }
+            finally { DestroyIcon(handle); }
         }
 
-        // Tray icon drawn to match the power button: filled gradient when jiggling,
-        // hollow dim ring when idle — readable at a glance in the notification area.
-        private static Icon MakeTrayIcon(bool active)
+        // Preserve the app silhouette at tray sizes. A bordered activity dot
+        // stays visible on both light and dark taskbars.
+        private Icon MakeTrayIcon(bool active)
         {
+            if (artwork == null) return null;
             try
             {
                 using (var bmp = new Bitmap(32, 32))
@@ -2203,16 +2532,16 @@ namespace MouseJigglerApp
                     {
                         g.SmoothingMode = SmoothingMode.AntiAlias;
                         g.Clear(Color.Transparent);
-                        var r = new Rectangle(4, 4, 23, 23);
+                        g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                        g.DrawImage(artwork, 0, 0, bmp.Width, bmp.Height);
                         if (active)
                         {
-                            using (var lgb = new LinearGradientBrush(r, Theme.Violet, Theme.Cyan, 45f))
-                                g.FillEllipse(lgb, r);
-                        }
-                        else
-                        {
-                            using (var pen = new Pen(Theme.RingOffHover, 3.5f))
-                                g.DrawEllipse(pen, r);
+                            using (var edge = new SolidBrush(Theme.HighContrast ? SystemColors.WindowText : Color.FromArgb(14, 50, 55)))
+                            using (var dot = new SolidBrush(Theme.HighContrast ? SystemColors.Window : Color.FromArgb(68, 255, 181)))
+                            {
+                                g.FillEllipse(edge, 15, 15, 17, 17);
+                                g.FillEllipse(dot, 17, 17, 13, 13);
+                            }
                         }
                     }
 
@@ -2242,11 +2571,6 @@ namespace MouseJigglerApp
             if (timer.Enabled)
             {
                 timer.Stop();
-                animTimer.Stop();
-                powerButton.Active = false;
-                powerButton.Pulse = 0;
-                status.Text = "IDLE";
-                status.ForeColor = Theme.TextDim;
                 tray.Text = "Mouse Jiggler (OFF)";
                 if (trayIconOff != null) tray.Icon = trayIconOff;
             }
@@ -2255,14 +2579,16 @@ namespace MouseJigglerApp
                 timer.Interval = intervalBox.Value * 1000;
                 timer.Start();
                 pulsePhase = 0;
-                animTimer.Start();
-                powerButton.Active = true;
-                status.Text = "ACTIVE";
-                status.ForeColor = Theme.Cyan;
                 tray.Text = "Mouse Jiggler (ON)";
                 if (trayIconOn != null) tray.Icon = trayIconOn;
                 lastNudgeTick = GetTickCount();
             }
+            powerButton.Active = status.Active = summary.Active = timer.Enabled;
+            powerButton.BackColor = status.BackColor = summary.BackColor = Theme.Banner(timer.Enabled);
+            status.Pulse = 0;
+            UpdateAnimation();
+            status.Text = timer.Enabled ? "Active" : "Idle";
+            Invalidate(banner, true);
             ApplyExecutionState();
         }
 
@@ -2359,6 +2685,8 @@ namespace MouseJigglerApp
                 if (placementSaveTimer != null) placementSaveTimer.Dispose();
                 if (trayIconOn  != null) trayIconOn.Dispose();
                 if (trayIconOff != null) trayIconOff.Dispose();
+                if (artwork != null) artwork.Dispose();
+                tips.Dispose();
             }
             base.Dispose(disposing);
         }
